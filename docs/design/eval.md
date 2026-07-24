@@ -401,6 +401,18 @@ hand-picked cases are too small, and v1 contains an infrastructure failure.
 
 ### 9.3 Full 120-case result
 
+> **Provenance — read before quoting these numbers.** This run measured the
+> 5-tool surface (`list_documents`, `search_corpus`, `read_passages`,
+> `get_revision_history`, `trace_references`) and the system prompt as of that
+> commit. Two tools (`search_multi` multi-query RRF, `resolve_document` fuzzy
+> candidate resolution) and their prompt policies landed *afterwards*, aimed at
+> the two weakest slices here (topical_exploration 20%, known-item typos). The
+> figures below are therefore a **baseline for the previous configuration**, not
+> a measurement of the current build; the re-run is pending. Every number in
+> §13's attribution analysis is derived from this same artifact and carries the
+> same caveat.
+
+
 The immutable merged report is
 `evals/reports/real-model-full-20260724-final`. It contains all 120 cases with
 no fail-fast omissions. Six timeout cases were rerun; the merge manifest names
