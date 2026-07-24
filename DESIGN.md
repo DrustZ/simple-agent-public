@@ -32,9 +32,10 @@ every decision — all statistics are **generated** into
   1000 rows (>90% empty cells), heavy merged cells; the trace matrix is 450k
   words. Fixed-size chunking floods any index with `| | |` fragments and
   shreds acceptance-criteria rows.
-- **Counts are ambiguous by nature**: 93 VVPR files = 91 logical IDs = 73
-  non-empty logical records. 3 ECR files exist while ~138 ECR numbers are
-  cited in bodies. Any single unqualified number is wrong.
+- **Counts are ambiguous by nature**: VVPR = 93 physical files, 74 non-empty
+  revisions, 91 logical IDs, 73 non-empty logical IDs, 72 preferred IDs — five
+  defensible answers to "how many protocols". 3 ECR files exist while ~138 ECR
+  numbers are cited in bodies. Any single unqualified number is wrong.
 - **Rev letters don't track recency** (BOM-079 rev P is *older* software than
   rev M; the true successor is a different ID, BOM-101), and the traceability
   graph lives in exact IDs inside table cells (`RSK_R230`, `PRD20.9`) across
@@ -85,13 +86,14 @@ layer (`t:12:r:4`) — a citation is machine-checkable, not decorative. The agen
 contract requires `[DOC-ID Rev X, locator]` on every claim, `(Obsolete)`
 markers, and named set semantics on every count.
 
-## 4. Evals (`evals/`, 35 tests)
+## 4. Evals (`evals/`, 80 tests)
 
 | Tier | What | Cost |
 |---|---|---|
-| 1 — catalog invariants (11) | generated stats vs independent recounts: 189/189 parsed, ECR=3, VVPR 93/74/91/72, 24 empty, all-obsolete IDs, BOM-079 sw-version resolution, BOM-055 ambiguity | free, always run |
-| 2 — R1–R7 acceptance matrix (19) | per query pattern: expected docs/rows, forbidden results, exhaustiveness, typo + held-out cases, citation locator validity | free, always run |
-| 3 — E2E agent traps (5) | parsed count claims (no `"3" in "138"` false passes), 510(k) absence honesty, Rev C→D ghost-revision recovery, citation resolution against the catalog | `RUN_LLM_EVALS=1` |
+| 1 — catalog invariants (11) | generated stats vs independent recounts: 189/189 parsed, ECR=3, VVPR 93 files / 74 non-empty / 91 IDs / 73 non-empty IDs / 72 preferred, 24 empty, all-obsolete IDs, BOM-079 sw-version resolution, BOM-055 ambiguity | free, always run |
+| 2 — acceptance matrix + regressions (44) | per query pattern: expected docs/rows (exact-set, not subset), forbidden results, exhaustiveness, typo + held-out cases, citation span/hash re-verification against the source, plus regressions from two adversarial audits (LIKE-wildcard escaping, typo-edge normalization, duplicate de-indexing, vMerge effective-text, edge provenance, three-state absence, 16-thread concurrency, windowed reads, obsolete-filter disclosure) | free, always run |
+| 3 — brief-query mapping (14) | every example query in the brief (B1–B14) mapped 1:1 to a deterministic test | free, always run |
+| 4 — E2E agent (11) | parsed count claims (no `"3" in "138"` false passes), absence honesty, ghost-revision recovery, citation resolution, scoped abstention, action-item synthesis, 3P mapping, completed-vs-planned decomposition | `RUN_LLM_EVALS=1` |
 
 Run: `uv run pytest evals/` (deterministic tiers) ·
 `RUN_LLM_EVALS=1 uv run pytest evals/` (all) ·

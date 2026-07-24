@@ -8,7 +8,7 @@
 
 ### Q1. Known-item ("Find the BOM for the MX1") — why catalog lookup first, and why disambiguate?
 - **Choice:** parsed catalog (doc_id, rev, status) → **disambiguate the request** → resolve revision with stated evidence, or return candidates.
-- **Why (edge cases):** "the BOM" matches two families — BOM-055 (top-level assembly, three coexisting non-obsolete revs E/F/G) and BOM-079/BOM-101 (software BOMs). A professional answer separates them, then prefers BOM-055@G with basis (ECR-593's release statement) and BOM-079@M with basis (sw-version ordering — the rev *letter* order contradicts). Obsolete status exists **only in filenames**, so body-text indexes can't even prefer current over obsolete.
+- **Why (edge cases):** "the BOM" matches two families — BOM-055 (top-level assembly, three coexisting non-obsolete revs E/F/G) and BOM-079/BOM-101 (software BOMs). A professional answer separates them. As built, the resolver returns BOM-055 as **`ambiguous` (candidates G/F/E, preferred_rev=None)** — `read_passages` defaults to candidate G *while explicitly flagging the ambiguity*; the deterministic upgrade to `preferred_with_evidence` via ECR corroboration (ECR-593's body states "BOM-055 updated to Rev G") is designed but not implemented — the agent can still surface that evidence itself via `get_revision_history`. BOM-079@M *is* resolved with evidence (sw-version ordering — the rev *letter* order contradicts). Obsolete status exists **only in filenames**, so body-text indexes can't even prefer current over obsolete.
 - **Alternatives:** vector/BM25 over bodies (status-blind, family-blind); fuzzy filename match alone (no fallback for items that exist only as mentions, e.g. the 510(k)).
 - **Tradeoff:** tolerant parser for an irregular grammar (10+ variant classes) — one-time cost, table-driven tests.
 
@@ -35,13 +35,13 @@
 - **Tradeoff:** depends on history tables being parsable — they are, in both doc populations; when absent we degrade to "files exist; no change description available".
 
 ### Q6. Cross-doc traceability — why graph traversal, not semantic search?
-- **Choice:** reference edge list over two ID namespaces (doc IDs + requirement IDs), extracted with **overlapping-match** regex (`RSK_R230PRD20.9` concatenations); agentic hop-by-hop walk verifying each hop (exists? status? empty?).
-- **Why:** the verified chain URRA row → `RSK_R230` → VVAM row → 3P-P01-33 crosses documents that share almost no vocabulary; no embedding makes the hop. Dangling edges are the *point*: each is a traceability gap an auditor wants surfaced.
+- **Choice:** reference edge list over two ID namespaces (doc IDs + requirement IDs), extracted with **overlapping-match** regex (`RSK_R230PRD20.9` concatenations — regression-tested: both IDs extract); agentic hop-by-hop walk verifying each hop (exists? status? empty?).
+- **Why:** the verified chain URRA row → `RSK_R230` → VVAM row → 3P-P01-33 crosses documents that share almost no vocabulary. The **exact graph provides auditable guarantees** for the hop — dense retrieval could *assist candidate discovery* between vocabulary-disjoint hops, but cannot prove an edge exists or that a cited target is absent. Dangling edges are the *point*: each is a traceability gap an auditor wants surfaced.
 - **Alternatives:** GraphRAG/LLM-extracted KG (hallucination-prone edges; ours are deterministic regex over exact IDs); Neo4j (edge table + SQL joins suffice at this fan-out).
 
 ### Q7. Enumeration — why is counting SQL-only, and which count?
 - **Choice:** counts come from the catalog with **named set semantics** — `physical_files` / `non_empty_revisions` / `logical_ids` / `preferred_ids` — never from retrieval. Empty docs excluded by default (brief: "ignore all empty docs") but kept in the catalog (`searchable=false`) so exclusions are disclosed and provenance survives.
-- **Why:** "how many verification protocols" has four defensible answers (93 files / 74 non-empty / 91 IDs / 73 non-empty logical records) — an unqualified number is wrong no matter what. "How many ECRs": 3 files vs ~138 cited numbers; top-k context extrapolation is structurally hallucination.
+- **Why:** "how many verification protocols" has five defensible answers — **93 physical files / 74 non-empty revisions / 91 logical IDs / 73 non-empty logical IDs / 72 preferred IDs** (73 minus the obsolete-only VVPR-SWV-032) — an unqualified number is wrong no matter what. "How many ECRs": 3 files vs ~138 cited numbers; top-k context extrapolation is structurally hallucination.
 - **Tradeoff:** verbose answers; that verbosity *is* the audit trail.
 
 ---
@@ -60,7 +60,7 @@
 - **Alternatives:** Elasticsearch (operationally heavy for one day/189 docs; right at 100k+); rank-bm25 (in-memory, no persistence/filters); Whoosh/tantivy (maintenance/FFI).
 
 ### Q10. Why not a vector database as the backbone?
-- Verified structural failures: status-blind (lifecycle only in filenames); can't enumerate (top-k vs 90+ answer sets); 24 empty docs unembeddable; padded-row + device-log chunk pollution; hallucinated counts. Embeddings earn P2 for vocabulary bridging, fused via RRF, and are never a source of counts, status, or existence claims.
+- Stated precisely: **vector-only top-k retrieval cannot prove exact set membership** — it cannot produce a provably-complete enumeration, an anti-join ("what's missing"), or a status-filtered set, because (verified on this corpus) lifecycle lives only in filenames, 24 empty docs are unembeddable, and padded-row/device-log chunks pollute the index. None of this says embeddings are useless: they earn P2 for vocabulary bridging and candidate discovery, fused via RRF — they are simply never the *source of record* for counts, status, or existence claims.
 
 ### Q11. Why not stuff the whole corpus into a long context?
 - Cleaned corpus ≈ 1.5–2M tokens — above practical limits, cost explodes per query, lost-in-the-middle degrades extraction, and there's no mechanical citation check. But *selective* context-stuffing is exactly what `read_passages` does — the difference is selection by catalog/graph first.
@@ -111,8 +111,10 @@
 
 ## F. Implementation decision trees (code-level choices, as built)
 
-Each entry: **decision → options → choice + why → accepted tradeoff.** These are
-the questions an interviewer asks pointing at a specific line of code.
+Each entry follows the ADR template: **scope → choice → rejected alternatives →
+current evidence → known risks → switch trigger** (what measurement would make
+us change the decision). These are the questions an interviewer asks pointing
+at a specific line of code.
 
 ### F1. DOCX parsing: python-docx vs pandoc vs markitdown vs raw XML
 - **Chose python-docx (`iter_inner_content()`, pinned `>=1.2,<2`).** We need block *order* (headings→tables), per-cell `gridSpan`/`vMerge`, row coordinates for locators, and padding-strip with counts — pandoc/markitdown produce text we'd have to re-parse and lose coordinates; raw XML is all control, no leverage.
@@ -144,7 +146,7 @@ the questions an interviewer asks pointing at a specific line of code.
 ### F7. Tool surface: 5 tools, not 1 mega-tool, not 10 micro-tools
 - One tool per *intent* (enumerate / find passages / read / revision forensics / graph walk) so the docstrings carry the contracts ("the ONLY valid source for counts") and the tool trace reads like an audit log.
 - Mega-tool ("query(sql_like)") pushes correctness into prompt engineering; micro-tools (separate `count_documents`, `get_section`, ...) multiply round-trips — each hop costs latency in the loop.
-- deepagents built-ins (virtual-FS `ls/grep`, `write_todos`, `task`) stay enabled: planning is useful, the virtual FS can't touch the corpus anyway, and `test_tool_surface_pinned` freezes the exposed set so drift is caught.
+- **deepagents built-ins — current state, stated precisely:** the built-ins (virtual-FS `ls/grep`, `write_todos`, `task`) remain enabled; planning is useful and the virtual FS can't touch the corpus. `test_tool_surface_pinned` pins our `CORE_TOOLS` set only — it does NOT introspect the compiled agent's full tool surface (known limitation). deepagents' **Profiles** mechanism is the documented way to explicitly exclude built-ins (write/delegate) — that hardening plus a compiled-surface assertion is backlog. Risk accepted for the trial: the prompt forbids using built-ins for corpus work; switch trigger: any Tier-3 trace showing the agent touching the virtual FS for corpus questions.
 
 ### F8. SQLite threading: `check_same_thread=False` on a read-only connection
 - Found via Tier-3 (LangGraph executes tools on worker threads → `ProgrammingError`). Options: thread-local connections (more code, no benefit read-only), serializing tool calls (kills parallel tool use), `check_same_thread=False` (safe: the connection is read-only after build; writes happen in `build_index` on its own connection).
@@ -163,7 +165,7 @@ the questions an interviewer asks pointing at a specific line of code.
 - Typo tolerance ("verifcation plan") = per-token best-ratio ≥0.85 + ID similarity. rapidfuzz is 100× faster but a dependency we don't need at this scale; embeddings for typos is a cannon for a fly. At product scale: rapidfuzz + trigram index (extension.md).
 
 ### F13. Model policy: sonnet-5 in the loop, opus-4-8 for synthesis/judge
-- Grid-tested reasoning (eval.md §4): the tool loop is many small structured decisions — sonnet-5 holds discipline (haiku drops the "never count from snippets" rule on multi-hop chains); opus-4-8 reserved for walkthrough-quality synthesis and claim-support judging where depth pays. Provider-agnostic via `model_str` (`--model` flag end-to-end).
+- **Initial policy, not a measured grid result** (the grid is backlog — eval.md §4): the tool loop is many small structured decisions where sonnet-5 held discipline in our Tier-3 runs; opus-4-8 reserved for walkthrough-quality synthesis and (once calibrated) claim-support judging. Validation plan: same fixed acceptance set across the model grid, compare pass rate / cost / latency per role. Provider-agnostic via `model_str` (`--model` flag end-to-end).
 
 ### F14. Ambiguity UX: return candidates + basis; agent reads best candidate with a warning
 - `read_passages("BOM-055")` doesn't refuse — it reads G *and* says "revision ambiguous — candidates [G,F,E]; rev-letter ranking unverified". Refusing on every ambiguity is unusable; silently picking is dishonest; warn-and-proceed matches how a quality engineer actually works.

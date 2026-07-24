@@ -24,7 +24,7 @@ from docx import Document
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
-from agent.corpus.naming import parse_filename, sw_key
+from agent.corpus.naming import normalize_ref, parse_filename, sw_key
 from agent.corpus.refs import extract_ids, is_requirement_id
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -53,12 +53,19 @@ def _cell_meta(tc) -> tuple[int, str | None]:
 
 def _extract_table(tbl: Table) -> tuple[list[dict], int]:
     """Canonical rows with coordinates + merge context. Fully-empty rows dropped
-    (Excel flattening pads sheets to exactly 1000 rows) but counted."""
+    (Excel flattening pads sheets to exactly 1000 rows) but counted.
+
+    vMerge continuation cells inherit the restart cell's text as 'eff'
+    (effective text): a result row like '... | PASS' keeps its link to the
+    Requirement-ID that lives in the merged cell above it. Raw text and merge
+    metadata are preserved unchanged."""
     rows, total = [], 0
+    carry: dict[int, str] = {}  # grid column -> text of the vMerge restart cell
     # oxml iteration: python-docx has no public per-cell merge API
     for ri, tr in enumerate(tbl._tbl.iterchildren(W + "tr")):
         total += 1
         cells = []
+        grid = 0
         for ci, tc in enumerate(tr.iterchildren(W + "tc")):
             text = _cell_text(tc)
             span, vmerge = _cell_meta(tc)
@@ -67,6 +74,15 @@ def _extract_table(tbl: Table) -> tuple[list[dict], int]:
                 cell["gridSpan"] = span
             if vmerge:
                 cell["vMerge"] = vmerge
+            if vmerge == "restart":
+                carry[grid] = text
+            elif vmerge == "continue":
+                inh = carry.get(grid)
+                if inh and not text:
+                    cell["eff"] = inh
+            else:
+                carry.pop(grid, None)
+            grid += span
             cells.append(cell)
         if any(c["text"] for c in cells):
             rows.append({"r": ri, "cells": cells})
@@ -94,6 +110,39 @@ def _heading_level(p: Paragraph) -> int:
     return int(m.group(1)) if m else 0
 
 
+_HDR_DATE_RE = re.compile(r"\b(\d{1,2}\s+[A-Z][a-z]{2,8}\s+\d{4}|\d{4}-\d{2}-\d{2})\b")
+_HDR_REV_RE = re.compile(r"\bRev(?:ision)?\.?\s*:?\s*([A-Z])\b")
+
+
+def _header_metadata(doc: Document, filename_rev: str) -> tuple[dict, list[str]]:
+    """Page headers carry effective dates and revision letters the body lacks.
+    Returns (fields, warnings) — warnings flag header/filename rev conflicts."""
+    texts: list[str] = []
+    for sec in doc.sections:
+        hdr = sec.header
+        if hdr is None:
+            continue
+        texts += [p.text.strip() for p in hdr.paragraphs if p.text.strip()]
+        for tbl in hdr.tables:
+            for tr in tbl._tbl.iterchildren(W + "tr"):
+                texts += [t for t in (_cell_text(tc) for tc in
+                                      tr.iterchildren(W + "tc")) if t]
+    blob = " | ".join(texts)
+    fields = {"header_text": blob[:300] or None,
+              "header_effective_date": None, "header_rev": None}
+    warnings = []
+    m = _HDR_DATE_RE.search(blob)
+    if m:
+        fields["header_effective_date"] = m.group(1)
+    m = _HDR_REV_RE.search(blob)
+    if m:
+        fields["header_rev"] = m.group(1)
+        if m.group(1) != filename_rev:
+            warnings.append(f"header revision '{m.group(1)}' conflicts with "
+                            f"filename revision '{filename_rev}'")
+    return fields, warnings
+
+
 def convert_file(path: Path, meta: dict, dst: Path) -> dict:
     """Convert one DOCX; returns its manifest record (with '_refs' side channel)."""
     doc = Document(str(path))
@@ -107,7 +156,7 @@ def convert_file(path: Path, meta: dict, dst: Path) -> dict:
     ti = 0
     word_count = 0
     log_buf: list[str] = []
-    all_text: list[str] = []
+    texts: list[tuple[str, str]] = []  # (locator, text) — edge provenance
 
     def flush_logs():
         nonlocal log_buf
@@ -133,13 +182,13 @@ def convert_file(path: Path, meta: dict, dst: Path) -> dict:
                 md.append(text)
             md.append("")
             word_count += len(text.split())
-            all_text.append(text)
+            texts.append((f"s:{section}", text))
         elif isinstance(item, Table):
             flush_logs()
             ti += 1
             rows, total = _extract_table(item)
             tpath = outdir / "tables" / f"table-{ti:03d}.jsonl"
-            with tpath.open("w") as f:
+            with tpath.open("w", encoding="utf-8") as f:
                 for row in rows:
                     rec = {"t": ti, "section": section, **row}
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -150,7 +199,7 @@ def convert_file(path: Path, meta: dict, dst: Path) -> dict:
                 for c in row["cells"]:
                     if c["text"]:
                         word_count += len(c["text"].split())
-                        all_text.append(c["text"])
+                        texts.append((f"t:{ti}:r:{row['r']}", c["text"]))
     flush_logs()
 
     links = []
@@ -158,10 +207,13 @@ def convert_file(path: Path, meta: dict, dst: Path) -> dict:
         if rel.reltype.endswith("/hyperlink") and rel.is_external:
             links.append(rel.target_ref)
 
+    header_fields, header_warnings = _header_metadata(doc, meta["revision"])
+
     empty = word_count == 0
     manifest = {
         **{k: meta[k] for k in ("doc_id", "doc_type", "proj", "revision", "title",
                                  "file_status", "signed", "sw_version")},
+        **header_fields,
         "duplicate_of": f"{meta['doc_id']}@{meta['revision']}" if meta["duplicate"] else None,
         "empty": empty,
         "searchable": not empty,
@@ -175,7 +227,8 @@ def convert_file(path: Path, meta: dict, dst: Path) -> dict:
         "source_path": f"../{path.name}",
         "source_hash": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()[:16],
         "dir": dirname,
-        "conversion_warnings": [] if not empty else ["empty document body"],
+        "conversion_warnings": header_warnings + (
+            ["empty document body"] if empty else []),
     }
 
     fm = "\n".join(
@@ -184,18 +237,31 @@ def convert_file(path: Path, meta: dict, dst: Path) -> dict:
                   "sw_version", "empty", "searchable", "source_path")
     )
     body = "\n".join(md) if md else "*(empty document body — searchable: false)*"
-    (outdir / "document.md").write_text(f"---\n{fm}\n---\n\n{body}\n")
-    (outdir / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False))
+    (outdir / "document.md").write_text(f"---\n{fm}\n---\n\n{body}\n", encoding="utf-8")
+    (outdir / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False), encoding="utf-8")
     if not any((outdir / "tables").glob("*.jsonl")):
         shutil.rmtree(outdir / "tables", ignore_errors=True)
 
-    # reference edges (overlapping-safe), excluding self
-    counts: dict[str, int] = defaultdict(int)
-    for text in all_text:
-        for rid in extract_ids(text):
-            if rid != meta["doc_id"]:
-                counts[rid] += 1
-    manifest["_refs"] = counts
+    # reference edges (overlapping-safe, TYPO_MAP-normalized) with PROVENANCE —
+    # each edge keeps up to 3 (locator, span, raw) samples so trace_references
+    # can answer "which row established this edge". Normalization happens before
+    # the self-check so a typo'd self-reference (DHF-008 citing 'DHF-P01-008')
+    # is dropped as a self-edge.
+    refs: dict[str, dict] = {}
+    for loc, text in texts:
+        for rid, raw in extract_ids(text):
+            if not is_requirement_id(rid):
+                rid = normalize_ref(rid)
+            if rid == meta["doc_id"]:
+                continue
+            e = refs.setdefault(rid, {"n": 0, "raw_ids": set(), "samples": []})
+            e["n"] += 1
+            e["raw_ids"].add(raw)
+            if len(e["samples"]) < 3:
+                e["samples"].append({"loc": loc, "span": text[:160]})
+    manifest["_refs"] = {rid: {"n": e["n"], "raw_ids": sorted(e["raw_ids"])[:3],
+                               "samples": e["samples"]}
+                         for rid, e in refs.items()}
     return manifest
 
 
@@ -264,15 +330,17 @@ def convert_all(src: Path, dst: Path, verbose: bool = True) -> dict:
     known_ids = set(by_id)
     edges, dangling_ids, cited_ids = [], set(), set()
     for m in manifests:
-        for rid, n in m.pop("_refs").items():
+        for rid, info in m.pop("_refs").items():
             resolved = rid in known_ids
             cited_ids.add(rid)
             if not resolved and not is_requirement_id(rid):
                 dangling_ids.add(rid)
             edges.append({"from": m["dir"], "from_doc": m["doc_id"],
-                          "from_rev": m["revision"], "to_id": rid, "n": n,
-                          "resolved": resolved})
-    with (dst / "refs.jsonl").open("w") as f:
+                          "from_rev": m["revision"], "to_id": rid,
+                          "n": info["n"], "resolved": resolved,
+                          "raw_ids": info["raw_ids"],
+                          "samples": info["samples"]})
+    with (dst / "refs.jsonl").open("w", encoding="utf-8") as f:
         for e in edges:
             f.write(json.dumps(e, ensure_ascii=False) + "\n")
 
@@ -280,7 +348,7 @@ def convert_all(src: Path, dst: Path, verbose: bool = True) -> dict:
     corpus_version = "mfst-" + hashlib.sha256(docs_json.encode()).hexdigest()[:10]
     (dst / "manifest.json").write_text(json.dumps(
         {"corpus_version": corpus_version, "total_files": len(manifests),
-         "documents": manifests, "doc_ids": rollups}, indent=1, ensure_ascii=False))
+         "documents": manifests, "doc_ids": rollups}, indent=1, ensure_ascii=False), encoding="utf-8")
 
     per_type: dict[str, dict] = {}
     for t in sorted({m["doc_type"] for m in manifests}):
@@ -294,8 +362,17 @@ def convert_all(src: Path, dst: Path, verbose: bool = True) -> dict:
                        "non_empty_logical_ids": len(ne_ids),
                        "preferred_ids": len(pref)}
     doc_id_like = {i for i in cited_ids if not is_requirement_id(i)}
+    source_fp = hashlib.sha256("".join(
+        f"{p.name}:{p.stat().st_size};" for p in sorted(src.glob("*.docx"))
+        if not p.name.startswith("~$")).encode()).hexdigest()[:16]
     stats = {
         "corpus_version": corpus_version,
+        "source_fingerprint": source_fp,
+        "header_rev_conflicts": sorted(
+            m["dir"] for m in manifests
+            if any("header revision" in w for w in m["conversion_warnings"])),
+        "header_effective_dates": len(
+            [m for m in manifests if m["header_effective_date"]]),
         "total_files": len(manifests),
         "unparsed": unparsed,
         "per_type": per_type,
@@ -313,5 +390,5 @@ def convert_all(src: Path, dst: Path, verbose: bool = True) -> dict:
         "rows_total": sum(m["rows_total"] for m in manifests),
         "rows_kept": sum(m["rows_kept"] for m in manifests),
     }
-    (dst / "stats.json").write_text(json.dumps(stats, indent=1, ensure_ascii=False))
+    (dst / "stats.json").write_text(json.dumps(stats, indent=1, ensure_ascii=False), encoding="utf-8")
     return stats

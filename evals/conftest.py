@@ -41,7 +41,7 @@ def store():
 
 @pytest.fixture(scope="session")
 def stats():
-    return json.loads((CONVERTED / "stats.json").read_text())
+    return json.loads((CONVERTED / "stats.json").read_text(encoding="utf-8"))
 
 
 @pytest.fixture(scope="session")

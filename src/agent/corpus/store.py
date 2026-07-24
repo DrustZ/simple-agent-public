@@ -17,11 +17,25 @@ import hashlib
 import json
 import os
 import sqlite3
+import threading
 from pathlib import Path
 
 from agent.corpus import search as se
 from agent.corpus.naming import TYPE_ALIASES, normalize_ref, normalize_title
-from agent.corpus.refs import extract_ids, is_requirement_id
+from agent.corpus.refs import canonical_req_id, extract_ids, is_requirement_id
+
+_BUILD_LOCK = threading.Lock()
+
+
+def _cursor_off(cursor: str | None) -> int:
+    """Parse 'o:N'/'b:N'/'r:N'-style cursors defensively (LLM-generated input)."""
+    if not cursor:
+        return 0
+    try:
+        return int(str(cursor).split(":")[1])
+    except (IndexError, ValueError):
+        raise ValueError(f"invalid cursor {cursor!r}; expected form 'o:N'/'b:N'/'r:N' "
+                         "taken verbatim from a previous next_cursor") from None
 
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CORPUS_DIR = Path(os.environ.get(
@@ -40,8 +54,8 @@ class CorpusStore:
             raise FileNotFoundError(
                 f"corpus artifacts missing at {self.dir} — "
                 "run: uv run python scripts/build_corpus.py")
-        self.manifest = json.loads(mpath.read_text())
-        self.stats = json.loads((self.dir / "stats.json").read_text())
+        self.manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        self.stats = json.loads((self.dir / "stats.json").read_text(encoding="utf-8"))
         self.corpus_version = self.manifest["corpus_version"]
         self.docs = self.manifest["documents"]          # physical files
         self.rollups = self.manifest["doc_ids"]         # logical IDs
@@ -50,14 +64,18 @@ class CorpusStore:
         for d in self.docs:
             self._by_id.setdefault(d["doc_id"], []).append(d)
         self._cite_n = 0
-        self._db: sqlite3.Connection | None = None
+        self._local = threading.local()  # per-thread read connections
         self.db_path = self.dir / "corpus.db"
 
     # ------------------------------------------------------------- index
     def build(self, force: bool = False) -> None:
-        if force or not self._index_fresh():
-            se.build_index(self.db_path, self.dir, self.manifest)
-            self._db = None
+        # lock + write-to-tmp + atomic replace: concurrent first calls (LangGraph
+        # tool threads) must not race a half-built index
+        with _BUILD_LOCK:
+            if force or not self._index_fresh():
+                tmp = self.db_path.with_suffix(".tmp")
+                se.build_index(tmp, self.dir, self.manifest)
+                os.replace(tmp, self.db_path)
 
     def _index_fresh(self) -> bool:
         if not self.db_path.exists():
@@ -73,13 +91,16 @@ class CorpusStore:
 
     @property
     def db(self) -> sqlite3.Connection:
-        if self._db is None:
+        """Thread-local read connection. A single shared connection — even with
+        check_same_thread=False — corrupts statements under LangGraph's
+        concurrent tool threads (verified: InterfaceError under load)."""
+        con = getattr(self._local, "con", None)
+        if con is None:
             self.build()
-            # LangGraph executes tool calls on worker threads; this connection is
-            # read-only after build, so cross-thread sharing is safe.
-            self._db = sqlite3.connect(self.db_path, check_same_thread=False)
-            self._db.row_factory = sqlite3.Row
-        return self._db
+            con = sqlite3.connect(self.db_path)
+            con.row_factory = sqlite3.Row
+            self._local.con = con
+        return con
 
     # ---------------------------------------------------------- citations
     def _cite(self, doc: dict, locator: str, span: str) -> dict:
@@ -173,9 +194,14 @@ class CorpusStore:
                                   for f in sorted(files, key=lambda x: x["revision"])],
                 })
 
-        off = int(cursor.split(":")[1]) if cursor else 0
+        off = _cursor_off(cursor)
         page = items[off:off + limit]
-        out = {"counts": counts, "count_semantics":
+        out = {"counts": counts,
+               "counts_scope": "counts describe the FULL matched scope (all "
+                               "statuses); filtered_total is the item count for "
+                               f"status={status!r}",
+               "filtered_total": len(items),
+               "count_semantics":
                    "physical_files=every .docx; non_empty_revisions=files with body "
                    "text; logical_ids=distinct doc IDs; preferred_ids=IDs with a "
                    "non-obsolete, non-empty revision",
@@ -211,8 +237,18 @@ class CorpusStore:
             return {"found": True, "doc_id": rid, "resolution": res,
                     "files": [self._file_item(f) for f in self._by_id[rid]],
                     "corpus_version": self.corpus_version}
-        # fuzzy: score every logical ID by title-token + id similarity
-        qt = normalize_title(ref).split()
+        # alias-type expansion: "bil of materials" ~ "bill of materials" -> BOM.
+        # Necessary because type names rarely appear in titles (the BOMs are
+        # titled "MX1 Top-level assembly").
+        qnorm = normalize_title(ref)
+        alias_boost: dict[str, float] = {}
+        for t, aliases in TYPE_ALIASES.items():
+            best = max(difflib.SequenceMatcher(None, qnorm, a).ratio()
+                       for a in aliases)
+            if best >= 0.75:
+                alias_boost[t] = best
+        # fuzzy: score every logical ID by title-token + id + alias similarity
+        qt = qnorm.split()
         scored = []
         for did, files in self._by_id.items():
             tt = normalize_title(files[0]["title"] + " " + did).split()
@@ -221,7 +257,8 @@ class CorpusStore:
                              for t in tt), default=0) for q in qt) / len(qt)
             else:
                 s = 0.0
-            s = max(s, difflib.SequenceMatcher(None, rid, did).ratio())
+            s = max(s, difflib.SequenceMatcher(None, rid, did).ratio(),
+                    alias_boost.get(files[0]["doc_type"], 0.0))
             scored.append((round(s, 3), did, files[0]["title"]))
         scored.sort(reverse=True)
         return {"found": False, "query": ref, "normalized": rid,
@@ -235,6 +272,10 @@ class CorpusStore:
     def search(self, query: str, mode: str = "bm25", doc_type: str | None = None,
                include_obsolete: bool = False, cursor: str | None = None,
                limit: int = 10) -> dict:
+        if not query or not query.strip():
+            return {"error": "empty query — pass search terms, or use "
+                             "list_documents for enumeration",
+                    "corpus_version": self.corpus_version}
         t = self._match_type(doc_type)
         where, params = ["cs.file_status != 'orphan'"], []
         if not include_obsolete:
@@ -243,11 +284,12 @@ class CorpusStore:
             where.append("cs.doc_type = ?")
             params.append(t)
         cond = " AND ".join(where)
-        off = int(cursor.split(":")[1]) if cursor else 0
+        off = _cursor_off(cursor)
 
         def run(match: str):
             sql = (f"SELECT cs.doc_id, cs.rev, cs.file_status, cs.kind, cs.section, "
-                   f"cs.locator, cs.dir, snippet(chunks, 2, '[', ']', ' … ', 20) AS snip, "
+                   f"cs.locator, cs.dir, cs.text AS text, "
+                   f"snippet(chunks, 2, '[', ']', ' … ', 20) AS snip, "
                    f"bm25(chunks) AS rank FROM chunks "
                    f"JOIN chunk_store cs ON cs.id = chunks.rowid "
                    f"WHERE chunks MATCH ? AND {cond} "
@@ -258,36 +300,71 @@ class CorpusStore:
             rows = self.db.execute(sql, [match, *params, limit, off]).fetchall()
             return total, rows
 
+        def hidden_obsolete(sql_frag: str, args: list) -> int:
+            """How many hits the default obsolete filter hides — disclosed so
+            'filtered out' is never mistaken for 'does not exist'."""
+            if include_obsolete:
+                return 0
+            extra = [] if not t else [t]
+            return self.db.execute(sql_frag, [*args, *extra]).fetchone()[0]
+
+        match_kind, hidden = "fts_terms", 0
         try:
-            total, rows = run(se.fts_match_expr(query, mode))
+            match = se.fts_match_expr(query, mode)
+            match_kind = "fts_phrase" if mode == "exact" else "fts_terms"
+            total, rows = run(match)
             if total == 0 and mode == "bm25":
-                total, rows = run(se.fts_match_expr_or(query))
+                match = se.fts_match_expr_or(query)
+                match_kind = "fts_terms_or"
+                total, rows = run(match)
+            hidden = hidden_obsolete(
+                "SELECT count(*) FROM chunks JOIN chunk_store cs ON "
+                "cs.id=chunks.rowid WHERE chunks MATCH ? AND "
+                "cs.file_status='obsolete'" + (" AND cs.doc_type=?" if t else ""),
+                [match])
         except sqlite3.OperationalError:
             total, rows = 0, []
-        if total == 0:  # exact-string fallback for odd punctuation
-            like = f"%{query}%"
+        if total == 0:  # literal-substring fallback for odd punctuation
+            # escape LIKE metacharacters: '%'/'_' in the query must match
+            # literally ('X_ray' must NOT match 'X-ray')
+            esc = (query.replace("\\", "\\\\").replace("%", "\\%")
+                        .replace("_", "\\_"))
+            like = f"%{esc}%"
+            match_kind = "like_literal"
             total = self.db.execute(
-                f"SELECT count(*) FROM chunk_store cs WHERE cs.text LIKE ? AND {cond}",
-                [like, *params]).fetchone()[0]
+                f"SELECT count(*) FROM chunk_store cs WHERE cs.text LIKE ? "
+                f"ESCAPE '\\' AND {cond}", [like, *params]).fetchone()[0]
             rows = self.db.execute(
                 f"SELECT cs.*, NULL AS snip, 0 AS rank FROM chunk_store cs "
-                f"WHERE cs.text LIKE ? AND {cond} LIMIT ? OFFSET ?",
+                f"WHERE cs.text LIKE ? ESCAPE '\\' AND {cond} LIMIT ? OFFSET ?",
                 [like, *params, limit, off]).fetchall()
+            hidden = hidden_obsolete(
+                "SELECT count(*) FROM chunk_store cs WHERE cs.text LIKE ? "
+                "ESCAPE '\\' AND cs.file_status='obsolete'"
+                + (" AND cs.doc_type=?" if t else ""), [like])
 
         items = []
         for r in rows:
             doc = self._by_dir[r["dir"]]
             snip = r["snip"] or self._window(r["dir"], r["locator"], query)
+            # citation span = the chunk's CANONICAL text (re-readable via
+            # span_at), never the []-decorated display snippet
             items.append({"doc_id": r["doc_id"], "rev": r["rev"],
                           "status": r["file_status"], "kind": r["kind"],
                           "section": r["section"], "snippet": snip,
-                          "citation": self._cite(doc, r["locator"], snip)})
-        return {"items": items, "total": total,
-                "next_cursor": f"o:{off + limit}" if off + limit < total else None,
-                "is_exhaustive": off + len(items) >= total,
-                "corpus_version": self.corpus_version,
-                "note": "search is for FINDING passages — counts/enumeration must "
-                        "come from list_documents"}
+                          "citation": self._cite(doc, r["locator"], r["text"])})
+        out = {"items": items, "total": total, "match_kind": match_kind,
+               "next_cursor": f"o:{off + limit}" if off + limit < total else None,
+               "is_exhaustive": off + len(items) >= total,
+               "corpus_version": self.corpus_version,
+               "note": "search is for FINDING passages — counts/enumeration must "
+                       "come from list_documents"}
+        if hidden:
+            out["obsolete_hits_hidden"] = hidden
+            out["note"] += (f"; {hidden} hit(s) in OBSOLETE revisions were "
+                            "filtered out — retry include_obsolete=true to see "
+                            "them (filtered is not the same as absent)")
+        return out
 
     def _window(self, dir_: str, locator: str, query: str) -> str:
         row = self.db.execute(
@@ -335,7 +412,11 @@ class CorpusStore:
                     "items": [], "corpus_version": self.corpus_version}
 
         out = {"doc_id": rid, "rev": file["revision"], "title": file["title"],
-               "status": file["file_status"], "warnings": warnings,
+               "status": file["file_status"], "signed": file["signed"],
+               "word_count": file["word_count"],
+               "source_file": file["source_path"].split("/")[-1],
+               "converted_dir": file["dir"],
+               "warnings": warnings,
                "corpus_version": self.corpus_version}
         if locator is None:
             out["section_map"] = self._section_map(file)
@@ -348,10 +429,20 @@ class CorpusStore:
             return self._read_linear(file, out, cursor)
         if locator.startswith("t:"):
             return self._read_table(file, out, locator, cursor)
+        if locator.startswith("s:") and "#" in locator:
+            # chunk-addressed section locator (as emitted by search_corpus):
+            # serve the exact chunk so search citations always read back
+            text = self.span_at(rid, file["revision"], locator)
+            if text is not None:
+                out.update({"items": [{"locator": locator, "text": text,
+                                       "citation": self._cite(file, locator, text)}],
+                            "total": 1, "next_cursor": None,
+                            "is_exhaustive": True})
+                return out
         return self._read_section(file, out, locator, cursor)
 
     def _md_body(self, file: dict) -> str:
-        md = (self.dir / file["dir"] / "document.md").read_text()
+        md = (self.dir / file["dir"] / "document.md").read_text(encoding="utf-8")
         return md.split("---\n", 2)[-1]
 
     def _section_map(self, file: dict) -> list:
@@ -368,14 +459,17 @@ class CorpusStore:
 
     def _read_linear(self, file: dict, out: dict, cursor: str | None) -> dict:
         blocks = [b for b in self._md_body(file).split("\n\n") if b.strip()]
-        off = int(cursor.split(":")[1]) if cursor else 0
+        off = _cursor_off(cursor)
         items, used = [], 0
         i = off
         while i < len(blocks) and used < READ_BUDGET_CHARS:
             b = blocks[i]
-            items.append({"locator": f"b:{i}", "text": b,
-                          "citation": self._cite(file, f"b:{i}", b)})
-            used += len(b)
+            item = {"locator": f"b:{i}", "text": b[:READ_BUDGET_CHARS],
+                    "citation": self._cite(file, f"b:{i}", b)}
+            if len(b) > READ_BUDGET_CHARS:  # one giant block can't bust budget
+                item["truncated"] = True
+            items.append(item)
+            used += len(item["text"])
             i += 1
         out.update({"items": items, "total": len(blocks),
                     "next_cursor": f"b:{i}" if i < len(blocks) else None,
@@ -385,6 +479,11 @@ class CorpusStore:
     def _read_section(self, file: dict, out: dict, locator: str,
                       cursor: str | None) -> dict:
         want = locator[2:].split("#")[0].strip().lower()
+        headings = self._headings(file)
+        if not any(want in h.lower() for h in headings):
+            out.update({"error": f"no section matching {want!r} in this document",
+                        "available_sections": headings, "items": []})
+            return out
         lines, cur, keep = self._md_body(file).splitlines(), "", []
         for ln in lines:
             if ln.startswith("#"):
@@ -392,14 +491,18 @@ class CorpusStore:
                 continue
             if want in cur.lower() and ln.strip() and not ln.startswith("|"):
                 keep.append((cur, ln.strip()))
-        off = int(cursor.split(":")[1]) if cursor else 0
+        off = _cursor_off(cursor)
         items, used, i = [], 0, off
         while i < len(keep) and used < READ_BUDGET_CHARS:
             sec, text = keep[i]
-            loc = f"s:{sec}#{i}"
-            items.append({"locator": loc, "section": sec, "text": text,
-                          "citation": self._cite(file, loc, text)})
-            used += len(text)
+            loc = f"s:{sec}"
+            item = {"locator": loc, "section": sec,
+                    "text": text[:READ_BUDGET_CHARS],
+                    "citation": self._cite(file, loc, text)}
+            if len(text) > READ_BUDGET_CHARS:
+                item["truncated"] = True
+            items.append(item)
+            used += len(item["text"])
             i += 1
         out.update({"items": items, "total": len(keep),
                     "next_cursor": f"p:{i}" if i < len(keep) else None,
@@ -409,13 +512,22 @@ class CorpusStore:
     def _read_table(self, file: dict, out: dict, locator: str,
                     cursor: str | None) -> dict:
         parts = locator.split(":")
-        tno = int(parts[1])
-        r0, r1 = 0, 10 ** 9
-        if len(parts) >= 4:
-            rng = parts[3].split("-")
-            r0, r1 = int(rng[0]), int(rng[-1])
+        try:
+            tno = int(parts[1])
+            r0, r1 = 0, 10 ** 9
+            if len(parts) >= 4:
+                rng = parts[3].split("-")
+                r0, r1 = int(rng[0]), int(rng[-1])
+        except (IndexError, ValueError):
+            raise ValueError(f"invalid table locator {locator!r}; expected "
+                             "'t:<n>' or 't:<n>:r:<a>-<b>'") from None
+        known = {tm["t"] for tm in file["tables"]}
+        if tno not in known:
+            out.update({"error": f"table {tno} does not exist in this document",
+                        "available_tables": file["tables"], "items": []})
+            return out
         if cursor:
-            r0 = int(cursor.split(":")[1])
+            r0 = _cursor_off(cursor)
         rows = self.db.execute(
             "SELECT t, r, section, cells FROM rows WHERE dir=? AND t=? AND r BETWEEN ? "
             "AND ? ORDER BY r", (file["dir"], tno, r0, r1)).fetchall()
@@ -425,7 +537,8 @@ class CorpusStore:
             if used >= READ_BUDGET_CHARS:
                 break
             cells = json.loads(row["cells"])
-            text = " | ".join(c["text"] for c in cells if c["text"])
+            text = " | ".join(c.get("eff") or c["text"] for c in cells
+                              if c.get("eff") or c["text"])
             loc = f"t:{row['t']}:r:{row['r']}"
             items.append({"locator": loc, "section": row["section"], "row": row["r"],
                           "cells": cells, "citation": self._cite(file, loc, text)})
@@ -435,10 +548,198 @@ class CorpusStore:
             "SELECT count(*) FROM rows WHERE dir=? AND t=?",
             (file["dir"], tno)).fetchone()[0]
         done = len(items) == len(rows)
+        # exhaustive = this scan ran to the table's end without a row-range cap;
+        # continuation pages (cursor-set r0) that reach the end still qualify
         out.update({"items": items, "total": total,
                     "next_cursor": None if done else f"r:{last_r + 1}",
-                    "is_exhaustive": done and r1 >= 10 ** 9 and r0 == 0})
+                    "is_exhaustive": done and r1 >= 10 ** 9})
         return out
+
+    # ------------------------------------------------ full-document viewer
+    WINDOW_THRESHOLD = 250_000   # bodies above this render as a window, not whole
+    WINDOW_ROWS = 60             # table rows around the cited row
+
+    def _window_table_md(self, file: dict, tno: int, center_kept: int,
+                         span_rows: int) -> tuple[str, int, int, int]:
+        """Markdown slice of one table around a kept-row ordinal.
+        Returns (md, start_ordinal, end_ordinal, total_kept)."""
+        total = self.db.execute(
+            "SELECT count(*) FROM rows WHERE dir=? AND t=?",
+            (file["dir"], tno)).fetchone()[0]
+        start = max(0, center_kept - span_rows // 2)
+        header = self.db.execute(
+            "SELECT cells FROM rows WHERE dir=? AND t=? ORDER BY r LIMIT 1",
+            (file["dir"], tno)).fetchone()
+        rows = self.db.execute(
+            "SELECT cells FROM rows WHERE dir=? AND t=? ORDER BY r "
+            "LIMIT ? OFFSET ?", (file["dir"], tno, span_rows, start)).fetchall()
+
+        def line(cells_json):
+            cells = json.loads(cells_json)
+            return "| " + " | ".join(
+                (c.get("eff") or c["text"]).replace("|", "\\|").replace("\n", " ")
+                for c in cells) + " |"
+
+        out = []
+        if header and start > 0:
+            out.append(line(header[0]))
+            out.append("|" + "---|" * len(json.loads(header[0])))
+        for i, row in enumerate(rows):
+            out.append(line(row[0]))
+            if i == 0 and start == 0:
+                out.append("|" + "---|" * len(json.loads(row[0])))
+        return "\n".join(out), start, start + len(rows), total
+
+    def document_markdown(self, doc_id: str, rev: str | None = None,
+                          locator: str | None = None,
+                          cap: int = 800_000,
+                          window_start: int | None = None) -> dict:
+        """Whole-document markdown projection for the UI viewer, plus an anchor
+        that lets the client scroll/highlight the cited location.
+
+        Giant documents (450k-word trace matrices) would freeze a browser if
+        rendered whole — above WINDOW_THRESHOLD the response is a WINDOW around
+        the cited location instead (windowed=true, with row-range info so the
+        client can page)."""
+        rid = normalize_ref(doc_id)
+        if rid not in self.rollups:
+            return {"error": f"{rid} is not a doc ID in this corpus snapshot"}
+        res = self.rollups[rid]["resolution"]
+        if rev:
+            file = next((f for f in self._by_id[rid]
+                         if f["revision"] == rev.upper() and not f["duplicate_of"]),
+                        None)
+            if file is None:
+                return {"error": f"{rid} has no revision {rev.upper()} on file",
+                        "revisions_on_file": sorted(f["revision"]
+                                                    for f in self._by_id[rid])}
+        else:
+            file = self._preferred_file(rid)
+        warnings = []
+        if res["state"] == "ambiguous" and not rev:
+            warnings.append(f"revision ambiguous — candidates {res['candidates']}; "
+                            f"showing {file['revision']}")
+        if res["state"] == "all_obsolete":
+            warnings.append("ALL revisions of this document are marked Obsolete")
+        if file["file_status"] == "obsolete":
+            warnings.append(f"rev {file['revision']} is marked Obsolete "
+                            "in the filename")
+        if file["empty"]:
+            warnings.append("document body is EMPTY — exists only as a filename")
+
+        body = "" if file["empty"] else self._md_body(file)
+        truncated = len(body) > cap
+        anchor = None
+        window = None
+
+        # windowed mode for giants: serve a slice, never the whole body
+        if len(body) > self.WINDOW_THRESHOLD:
+            if locator and locator.startswith("t:"):
+                try:
+                    parts = locator.split(":")
+                    tno = int(parts[1])
+                    r0 = int(parts[3].split("-")[0]) if len(parts) >= 4 else 0
+                    center = self.db.execute(
+                        "SELECT count(*) FROM rows WHERE dir=? AND t=? AND r<?",
+                        (file["dir"], tno, r0)).fetchone()[0]
+                    if window_start is not None:
+                        center = window_start + self.WINDOW_ROWS // 2
+                    md, w0, w1, tot = self._window_table_md(
+                        file, tno, center, self.WINDOW_ROWS)
+                    sec = self.db.execute(
+                        "SELECT section FROM rows WHERE dir=? AND t=? LIMIT 1",
+                        (file["dir"], tno)).fetchone()
+                    body = (f"### {sec['section'] if sec else ''} — table {tno}, "
+                            f"rows {w0}–{w1} of {tot} (windowed)\n\n" + md)
+                    window = {"table": tno, "start": w0, "end": w1, "total": tot}
+                    row = self.db.execute(
+                        "SELECT cells FROM rows WHERE dir=? AND t=? AND r=?",
+                        (file["dir"], tno, r0)).fetchone()
+                    if row:
+                        text = " | ".join(c.get("eff") or c["text"]
+                                          for c in json.loads(row["cells"])
+                                          if c.get("eff") or c["text"])
+                        anchor = {"kind": "text", "text": text[:200]}
+                    truncated = False
+                except (ValueError, IndexError):
+                    body, window = body[:self.WINDOW_THRESHOLD], {"fallback": True}
+                    truncated = True
+            else:
+                # text/heading anchors: slice around the first occurrence
+                probe = None
+                if locator and locator.startswith("s:"):
+                    chunk = self.db.execute(
+                        "SELECT text FROM chunk_store WHERE dir=? AND locator=?",
+                        (file["dir"], locator)).fetchone()
+                    probe = chunk["text"][:80] if chunk else None
+                idx = body.find(probe) if probe else -1
+                if idx >= 0:
+                    lo = max(0, idx - 15_000)
+                    body = ("*(windowed view around the cited location)*\n\n"
+                            + body[lo:idx + 25_000])
+                    anchor = {"kind": "text", "text": probe[:200]}
+                else:
+                    body = body[:60_000] + "\n\n*(document continues — windowed)*"
+                window = window or {"chars": True}
+                truncated = True
+            return {"doc_id": rid, "rev": file["revision"], "title": file["title"],
+                    "status": file["file_status"], "signed": file["signed"],
+                    "word_count": file["word_count"],
+                    "flattened_workbook": file["flattened_workbook"],
+                    "source_file": file["source_path"].split("/")[-1],
+                    "converted_dir": file["dir"],
+                    "resolution": res, "warnings": warnings,
+                    "markdown": body, "truncated": truncated,
+                    "windowed": True, "window": window,
+                    "anchor": anchor, "locator": locator,
+                    "corpus_version": self.corpus_version}
+        if locator:
+            try:
+                if locator.startswith("t:"):
+                    parts = locator.split(":")
+                    tno = int(parts[1])
+                    r0 = int(parts[3].split("-")[0]) if len(parts) >= 4 else 0
+                    ordinal = self.db.execute(
+                        "SELECT count(*) FROM rows WHERE dir=? AND t=? AND r<?",
+                        (file["dir"], tno, r0)).fetchone()[0]
+                    row = self.db.execute(
+                        "SELECT cells FROM rows WHERE dir=? AND t=? AND r=?",
+                        (file["dir"], tno, r0)).fetchone()
+                    text = ""
+                    if row:
+                        text = " | ".join(c.get("eff") or c["text"]
+                                          for c in json.loads(row["cells"])
+                                          if c.get("eff") or c["text"])
+                    anchor = {"kind": "table_row", "table_ordinal": tno,
+                              "kept_row_ordinal": ordinal, "text": text[:200]}
+                elif locator.startswith("s:"):
+                    chunk = self.db.execute(
+                        "SELECT text, section FROM chunk_store WHERE dir=? AND "
+                        "locator=?", (file["dir"], locator)).fetchone()
+                    if chunk:
+                        anchor = {"kind": "text", "section": chunk["section"],
+                                  "text": chunk["text"][:200]}
+                    else:
+                        anchor = {"kind": "heading",
+                                  "text": locator[2:].split("#")[0]}
+                elif locator.startswith("b:"):
+                    n = int(locator.split(":")[1])
+                    blocks = [b for b in body.split("\n\n") if b.strip()]
+                    if 0 <= n < len(blocks):
+                        anchor = {"kind": "text", "text": blocks[n][:200]}
+            except (ValueError, IndexError):
+                anchor = None
+        return {"doc_id": rid, "rev": file["revision"], "title": file["title"],
+                "status": file["file_status"], "signed": file["signed"],
+                "word_count": file["word_count"],
+                "flattened_workbook": file["flattened_workbook"],
+                "source_file": file["source_path"].split("/")[-1],
+                "converted_dir": file["dir"],
+                "resolution": res, "warnings": warnings,
+                "markdown": body[:cap], "truncated": truncated,
+                "windowed": False, "window": None,
+                "anchor": anchor, "locator": locator,
+                "corpus_version": self.corpus_version}
 
     # ------------------------------------------------------ P1: revisions
     def revision_history(self, doc_id: str) -> dict:
@@ -462,19 +763,28 @@ class CorpusStore:
                     " ".join(c["text"] for c in json.loads(row["cells"]))).lower()
             if "signoff" in row["section"].lower() or any(h in blob for h in HIST):
                 hist_tables.add(key)
+        # form templates carry their OWN lineage tables (an ECR at rev A embeds
+        # the QSF form's A..H history) — letters above the highest revision on
+        # disk cannot belong to this document's chain
+        max_rev = max(f["rev"] for f in files)
         for row in rows:
             if (row["dir"], row["t"]) not in hist_tables:
                 continue
             cells = json.loads(row["cells"])
             texts = [c["text"] for c in cells]
             if (len(texts) >= 2 and len(texts[0]) == 1 and texts[0].isalpha()
-                    and texts[0].isupper() and len(texts[1]) > 5):
+                    and texts[0].isupper() and len(texts[1]) > 5
+                    and texts[0] <= max_rev):
                 rev, desc = texts[0], texts[1]
                 extra = " | ".join(t for t in texts[2:] if t)
                 if rev not in seen or len(desc) > len(seen[rev]["description"]):
                     doc = self._by_dir[row["dir"]]
+                    # refs carry their file status so absence is never guessed
+                    ids = sorted({rid for rid, _ in extract_ids(desc + " " + extra)})
+                    refs = [{"id": r2, "has_file": normalize_ref(r2) in self.rollups}
+                            for r2 in ids]
                     entry = {"rev": rev, "description": desc, "extra": extra,
-                             "refs": sorted(set(extract_ids(desc + " " + extra))),
+                             "refs": refs,
                              "citation": self._cite(
                                  doc, f"t:{row['t']}:r:{row['r']}", desc)}
                     seen[rev] = entry
@@ -490,37 +800,86 @@ class CorpusStore:
                 "corpus_version": self.corpus_version}
 
     # ---------------------------------------------------------- P1: trace
+    def referenced_ids(self, prefix: str) -> dict:
+        """Mention census: every distinct ID of a type referenced in bodies,
+        with/without a file. The OTHER valid reading of 'how many X are in the
+        system' (list_documents counts files; this counts referenced IDs)."""
+        p = prefix.strip().upper().rstrip("*").rstrip("-")
+        rows = self.db.execute(
+            "SELECT to_id, sum(n) AS n, max(resolved) AS resolved FROM refs "
+            "WHERE to_id LIKE ? GROUP BY to_id ORDER BY to_id",
+            (f"{p}-%",)).fetchall()
+        ids = [{"id": r["to_id"], "mentions": r["n"],
+                "has_file": bool(r["resolved"])} for r in rows]
+        return {"prefix": p, "kind": "referenced_id_census",
+                "distinct_referenced": len(ids),
+                "with_file": sum(1 for i in ids if i["has_file"]),
+                "dangling": sum(1 for i in ids if not i["has_file"]),
+                "ids": ids,
+                "note": "census of IDs REFERENCED in document bodies; files on "
+                        "disk come from list_documents — report both readings",
+                "corpus_version": self.corpus_version}
+
     def trace(self, ref: str, direction: str = "both") -> dict:
-        rid = normalize_ref(ref) if not is_requirement_id(ref.strip()) else ref.strip()
+        r = ref.strip()
+        # census mode: a bare type ('ECR') or prefix pattern ('ECR-*')
+        if r.rstrip("*").rstrip("-").upper() in TYPE_ALIASES:
+            return self.referenced_ids(r)
+        rid = (r if is_requirement_id(r)
+               else canonical_req_id(r)      # repair 'RSK R230' -> 'RSK_R230'
+               or normalize_ref(r))
         out: dict = {"id": rid, "corpus_version": self.corpus_version}
         if rid in self.rollups:
-            out["target"] = {"kind": "document", "resolution":
+            out["target"] = {"kind": "file_present", "resolution":
                              self.rollups[rid]["resolution"],
                              "files": [self._file_item(f) for f in self._by_id[rid]]}
         elif is_requirement_id(rid):
             out["target"] = {"kind": "requirement_id"}
         else:
-            out["target"] = {"kind": "DANGLING",
-                             "note": "referenced in the corpus but no file exists"}
+            # three-state: an ID nobody ever wrote must not be called a
+            # "dangling reference" — that would fabricate corpus evidence
+            n_seen = self.db.execute(
+                "SELECT count(*) FROM refs WHERE to_id=?", (rid,)).fetchone()[0]
+            if n_seen:
+                out["target"] = {"kind": "referenced_but_missing",
+                                 "note": "cited in the corpus but no file exists"}
+            else:
+                out["target"] = {"kind": "unseen",
+                                 "note": "this ID appears NOWHERE in the corpus — "
+                                         "neither as a file nor as a reference"}
         if direction in ("out", "both") and rid in self.rollups:
             rows = self.db.execute(
-                "SELECT to_id, sum(n) AS n, max(resolved) AS resolved FROM refs "
+                "SELECT to_id, sum(n) AS n, max(resolved) AS resolved, "
+                "max(samples) AS samples FROM refs "
                 "WHERE from_doc=? GROUP BY to_id ORDER BY n DESC", (rid,)).fetchall()
-            out["outgoing"] = [self._edge(r["to_id"], r["n"], r["resolved"])
-                               for r in rows]
+            out["outgoing"] = [self._edge(r["to_id"], r["n"], r["resolved"],
+                                          r["samples"]) for r in rows]
             out["outgoing_dangling"] = sorted(
                 r["to_id"] for r in rows
                 if not r["resolved"] and not is_requirement_id(r["to_id"]))
         if direction in ("in", "both"):
             rows = self.db.execute(
-                "SELECT from_doc, from_rev, sum(n) AS n FROM refs WHERE to_id=? "
+                "SELECT from_doc, from_rev, sum(n) AS n, max(samples) AS samples "
+                "FROM refs WHERE to_id=? "
                 "GROUP BY from_doc, from_rev ORDER BY n DESC", (rid,)).fetchall()
             out["incoming"] = [{"from_doc": r["from_doc"], "rev": r["from_rev"],
-                                "mentions": r["n"]} for r in rows]
+                                "mentions": r["n"],
+                                "evidence": self._first_sample(r["samples"])}
+                               for r in rows]
         return out
 
-    def _edge(self, to_id: str, n: int, resolved: int) -> dict:
-        e: dict = {"to_id": to_id, "mentions": n}
+    @staticmethod
+    def _first_sample(samples_json: str | None) -> dict | None:
+        try:
+            samples = json.loads(samples_json or "[]")
+            return samples[0] if samples else None
+        except (json.JSONDecodeError, TypeError):
+            return None
+
+    def _edge(self, to_id: str, n: int, resolved: int,
+              samples_json: str | None = None) -> dict:
+        e: dict = {"to_id": to_id, "mentions": n,
+                   "evidence": self._first_sample(samples_json)}
         if resolved:
             res = self.rollups[to_id]["resolution"]
             e["status"] = {"resolution": res["state"],
@@ -534,19 +893,89 @@ class CorpusStore:
             e["status"] = "DANGLING — referenced but no file in corpus"
         return e
 
-    # --------------------------------------------------- eval-side checks
-    def locator_valid(self, citation: dict) -> bool:
-        did, rev, loc = citation["doc_id"], citation["rev"], citation["locator"]
-        file = next((f for f in self._by_id.get(did, [])
+    # ------------------------------------------- citation resolution (single
+    # source of truth: every locator resolves through span_at; the validator
+    # re-reads the source and recomputes the hash — a fabricated span or hash
+    # cannot pass even when it names a real document)
+
+    def span_at(self, doc_id: str, rev: str, locator: str) -> str | None:
+        """Canonical text at a locator, re-read from the source layers.
+        None = unresolvable."""
+        file = next((f for f in self._by_id.get(doc_id, [])
                      if f["revision"] == rev), None)
-        if file is None:
-            return False
-        if loc.startswith("t:"):
-            parts = loc.split(":")
-            q = self.db.execute(
-                "SELECT 1 FROM rows WHERE dir=? AND t=? AND r=?",
-                (file["dir"], int(parts[1]), int(parts[3].split("-")[0]))).fetchone()
-            return q is not None
-        if loc.startswith(("s:", "b:")):
-            return not file["empty"]
-        return False
+        if file is None or file["empty"]:
+            return None
+        try:
+            if locator.startswith("t:"):
+                parts = locator.split(":")
+                tno = int(parts[1])
+                rng = parts[3].split("-")
+                r0, r1 = int(rng[0]), int(rng[-1])
+                if tno < 0 or r0 < 0:
+                    return None
+                rows = self.db.execute(
+                    "SELECT cells FROM rows WHERE dir=? AND t=? AND r BETWEEN ? "
+                    "AND ? ORDER BY r", (file["dir"], tno, r0, r1)).fetchall()
+                if not rows:
+                    return None
+                # exact reconstruction of the row-group chunk text
+                return "\n".join(
+                    " | ".join(c.get("eff") or c["text"]
+                               for c in json.loads(row["cells"])
+                               if c.get("eff") or c["text"])
+                    for row in rows)
+            if locator.startswith("s:"):
+                chunk = self.db.execute(
+                    "SELECT text FROM chunk_store WHERE dir=? AND locator=?",
+                    (file["dir"], locator)).fetchone()
+                if chunk:
+                    return chunk["text"]
+                want = locator[2:].split("#")[0].strip().lower()
+                if want and any(want in h.lower() for h in self._headings(file)):
+                    keep = [t for s2, t in self._section_lines(file)
+                            if want in s2.lower()]
+                    return "\n".join(keep) if keep else None
+                return None
+            if locator.startswith("b:"):
+                n = int(locator.split(":")[1])
+                if n < 0:
+                    return None
+                blocks = [b for b in self._md_body(file).split("\n\n")
+                          if b.strip()]
+                return blocks[n] if n < len(blocks) else None
+        except (IndexError, ValueError):
+            return None
+        return None
+
+    def _section_lines(self, file: dict) -> list[tuple[str, str]]:
+        out, cur = [], ""
+        for ln in self._md_body(file).splitlines():
+            if ln.startswith("#"):
+                cur = ln.lstrip("# ").strip()
+            elif ln.strip() and not ln.startswith("|"):
+                out.append((cur, ln.strip()))
+        return out
+
+    def resolve_citation(self, citation: dict) -> dict:
+        """Validate a citation against the source: locator must resolve, the
+        evidence_span must appear in the canonical text, and the content_hash
+        must recompute from the span."""
+        text = self.span_at(citation.get("doc_id", ""), citation.get("rev", ""),
+                            citation.get("locator", ""))
+        if text is None:
+            return {"valid": False, "reason": "locator does not resolve"}
+        span = citation.get("evidence_span")
+        if span:
+            probe = span[:80]
+            if not (text.startswith(probe) or probe in text):
+                return {"valid": False, "reason": "evidence_span not found at "
+                        "locator", "canonical_span": text[:SPAN_CHARS]}
+            expect = "sha1:" + hashlib.sha1(
+                span[:SPAN_CHARS].encode()).hexdigest()[:12]
+            if citation.get("content_hash") and citation["content_hash"] != expect:
+                return {"valid": False, "reason": "content_hash does not "
+                        "recompute from evidence_span"}
+        return {"valid": True, "canonical_span": text[:SPAN_CHARS]}
+
+    def locator_valid(self, citation: dict) -> bool:
+        return self.resolve_citation(citation)["valid"]

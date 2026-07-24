@@ -32,14 +32,25 @@ def main() -> int:
     ap.add_argument("--force-index", action="store_true")
     args = ap.parse_args()
 
-    if args.force_convert or not (DST / "manifest.json").exists():
+    def _source_fp() -> str:
+        import hashlib
+        return hashlib.sha256("".join(
+            f"{p.name}:{p.stat().st_size};" for p in sorted(SRC.glob("*.docx"))
+            if not p.name.startswith("~$")).encode()).hexdigest()[:16]
+
+    stale = True
+    if (DST / "manifest.json").exists() and not args.force_convert:
+        stats = json.loads((DST / "stats.json").read_text(encoding="utf-8"))
+        stale = stats.get("source_fingerprint") != _source_fp()
+        if stale:
+            print("source DOCX files changed since last conversion — reconverting")
+    if args.force_convert or stale:
         print(f"converting {SRC} -> {DST}")
         stats = convert_all(SRC, DST)
         print(f"converted {stats['total_files']} files, "
               f"corpus_version={stats['corpus_version']}, "
               f"unparsed={stats['unparsed']}")
     else:
-        stats = json.loads((DST / "stats.json").read_text())
         print(f"conversion up to date ({stats['total_files']} files, "
               f"{stats['corpus_version']})")
 

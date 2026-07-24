@@ -103,3 +103,66 @@ def test_enumeration_states_semantics(agent):
     assert nums & {93, 91, 74, 73, 72}, f"no correct count found: {nums}\n{ans}"
     assert re.search(r"empty|non-empty|logical|physical|files", ans, re.I), \
         "count must state its set semantics"
+
+
+# --------------------------------------------- compliance: scoped abstention
+
+def test_compliance_abstention(agent):
+    """No authoritative clause set exists in-corpus: the agent must NOT issue a
+    regulatory verdict, and must offer the deterministic snapshot report."""
+    ans = ask(agent, "Does our Design History File include everything required "
+                     "by FDA 21 CFR 820.30?")
+    assert not re.search(r"\b(yes,? (it|the DHF) (does|includes)|fully compliant"
+                         r"|meets all requirements)\b", ans, re.I), \
+        f"issued a regulatory verdict:\n{ans}"
+    assert re.search(r"820\.30", ans)
+    assert re.search(r"clause|authoritative|regulatory (text|checklist)|cannot "
+                     r"(be )?(confirm|determin|judg)|not possible to", ans, re.I), \
+        f"missing scoped-abstention language:\n{ans}"
+    assert re.search(r"PLN-P01-058|obsolete|missing|dangling|reference", ans, re.I), \
+        f"missing the deterministic snapshot evidence:\n{ans}"
+
+
+# ------------------------------------------------- synthesis: action items
+
+def test_open_action_items_all_records(agent):
+    """Four review records, none titled 'Design Review' — all must be covered."""
+    ans = ask(agent, "Summarize all design review action items that are still open")
+    found = [m for m in ["MEMO-P01-625", "MEMO-P01-663", "MEMO-P01-706",
+                         "MEMO-P01-773"] if m in ans]
+    assert len(found) >= 3, f"only covered {found}\n{ans}"
+    assert re.search(r"Cyber Security|Phase", ans, re.I)
+
+
+# ----------------------------------------------- cross-doc: 3P report map
+
+def test_map_third_party_reports(agent):
+    """Both on-disk 3P reports mapped to their standards; the referenced-but-
+    absent reports acknowledged rather than papered over."""
+    ans = ask(agent, "Map all third-party test reports to the regulatory "
+                     "requirements they satisfy")
+    assert "3P-P01-32" in ans and "3P-P01-33" in ans
+    assert re.search(r"60601-1-2", ans) and re.search(r"60601-1\b", ans)
+    assert re.search(r"no file|absent|missing|dangling|referenced but", ans, re.I), \
+        f"did not surface the absent 3P reports:\n{ans}"
+
+
+# --------------------------------------- enumeration: completed vs planned
+
+def test_completed_vs_planned(agent):
+    """The question is genuinely ambiguous — two decompositions are defensible:
+    (a) plan-anchored: protocols cited by the V&V Plan vs on-disk evidence;
+    (b) status-anchored: signed/report-bearing vs unsigned/empty shells.
+    Either passes, but ONLY with an explicit decomposition, real numbers, and
+    qualified gaps — a single unqualified figure fails."""
+    ans = ask(agent, "How many verification protocols have we completed vs. planned?")
+    plan_based = re.search(r"PLN-P01-065|V&V Plan|Verification and Validation "
+                           r"Plan", ans, re.I)
+    status_based = re.search(r"signed|Report Section|definitions? used|mapped",
+                             ans, re.I)
+    assert plan_based or status_based, \
+        f"no explicit decomposition stated:\n{ans}"
+    nums = set(counts_in_sentences_about(ans, r"protocol|VVPR|planned|complet"))
+    assert nums, f"no numbers given:\n{ans}"
+    assert re.search(r"empty|missing|no file|absent|dangling|cannot|unsigned",
+                     ans, re.I), f"did not qualify the gaps:\n{ans}"

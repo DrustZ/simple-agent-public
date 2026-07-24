@@ -25,10 +25,21 @@ def _j(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, default=str)
 
 
+def _safe(fn, **kwargs) -> str:
+    """Tool-call boundary: malformed LLM-generated args (bad cursors/locators)
+    must come back as structured errors, not exceptions that abort the run."""
+    try:
+        return _j(fn(**kwargs))
+    except (ValueError, KeyError, IndexError, TypeError) as e:
+        return _j({"error": f"invalid arguments: {e}",
+                   "hint": "cursors/locators must be taken verbatim from a "
+                           "previous tool result"})
+
+
 @tool
-def list_documents(doc_type: str = None, title_query: str = None,
+def list_documents(doc_type: str | None = None, title_query: str | None = None,
                    status: str = "preferred", include_all: bool = False,
-                   cursor: str = None) -> str:
+                   cursor: str | None = None) -> str:
     """EXHAUSTIVE catalog listing — the ONLY valid source for counts and enumeration.
 
     Returns four count semantics (physical_files, non_empty_revisions, logical_ids,
@@ -40,14 +51,13 @@ def list_documents(doc_type: str = None, title_query: str = None,
     materials", "risk"). title_query fuzzy-matches titles and doc IDs (typo-tolerant).
     status: preferred | obsolete | any. Call with no filters for a corpus overview.
     """
-    s = get_store()
-    return _j(s.list(doc_type=doc_type, title_query=title_query, status=status,
-                     include_all=include_all, cursor=cursor))
+    return _safe(get_store().list, doc_type=doc_type, title_query=title_query,
+                 status=status, include_all=include_all, cursor=cursor)
 
 
 @tool
-def search_corpus(query: str, mode: str = "bm25", doc_type: str = None,
-                  include_obsolete: bool = False, cursor: str = None) -> str:
+def search_corpus(query: str, mode: str = "bm25", doc_type: str | None = None,
+                  include_obsolete: bool = False, cursor: str | None = None) -> str:
     """Full-text passage search (BM25) over all searchable document content.
 
     mode: "bm25" for topical queries; "exact" for literal strings and IDs
@@ -57,14 +67,13 @@ def search_corpus(query: str, mode: str = "bm25", doc_type: str = None,
     locator. NEVER derive counts from search results; use list_documents.
     Obsolete revisions are excluded unless include_obsolete=true.
     """
-    s = get_store()
-    return _j(s.search(query=query, mode=mode, doc_type=doc_type,
-                       include_obsolete=include_obsolete, cursor=cursor))
+    return _safe(get_store().search, query=query, mode=mode, doc_type=doc_type,
+                 include_obsolete=include_obsolete, cursor=cursor)
 
 
 @tool
-def read_passages(doc_id: str, rev: str = None, locator: str = None,
-                  cursor: str = None) -> str:
+def read_passages(doc_id: str, rev: str | None = None, locator: str | None = None,
+                  cursor: str | None = None) -> str:
     """Read document content with citations. Defaults to the preferred revision and
     warns when the revision is ambiguous (lists candidates + basis), obsolete-only,
     or the body is empty.
@@ -76,8 +85,8 @@ def read_passages(doc_id: str, rev: str = None, locator: str = None,
       cursor "b:0"       page linearly from the start
     Every item carries a citation record {doc_id, rev, locator, evidence_span}.
     """
-    s = get_store()
-    return _j(s.read(doc_id=doc_id, rev=rev, locator=locator, cursor=cursor))
+    return _safe(get_store().read, doc_id=doc_id, rev=rev, locator=locator,
+                 cursor=cursor)
 
 
 @tool
@@ -87,7 +96,7 @@ def get_revision_history(doc_id: str) -> str:
     DOCUMENT REVISION HISTORY tables — including revisions whose files no longer
     exist (revisions_only_in_history). Use for 'what changed between rev X and Y'.
     """
-    return _j(get_store().revision_history(doc_id))
+    return _safe(get_store().revision_history, doc_id=doc_id)
 
 
 @tool
@@ -97,8 +106,13 @@ def trace_references(id: str, direction: str = "both") -> str:
     Returns outgoing references (with per-target status: files + resolution, or
     DANGLING when the cited document has no file) and incoming citations (which
     documents mention this ID). Use for traceability chains and gap analysis.
+
+    CENSUS MODE: pass a type prefix like "ECR-*" (or just "ECR") to get every
+    distinct ID of that type referenced anywhere in document bodies, split into
+    with_file vs dangling — the second valid reading of "how many X exist"
+    (list_documents counts files on disk; the census counts referenced IDs).
     """
-    return _j(get_store().trace(id, direction=direction))
+    return _safe(get_store().trace, ref=id, direction=direction)
 
 
 CORE_TOOLS = [list_documents, search_corpus, read_passages,

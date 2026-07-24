@@ -86,7 +86,7 @@ Three patterns are inherently multi-hop: the chain URRA row → `RSK_R230` → V
 *Tradeoff:* 5–15 LLM round-trips on hard queries; accepted per NFR, mitigated by catalog fast-paths for cheap patterns.
 
 ### ADR-7: LLM-routed strategy, not a hardcoded query classifier
-Tool descriptions + hard rules ("counts only from `list_documents`") + deepagents' planning loop; misroutes visible in traces, caught by acceptance-matrix evals. Note: deepagents' built-in `ls/grep/read_file` operate on a **virtual filesystem** and can't see the corpus; our tools are the only corpus path, and a **tool-surface smoke test** pins exactly which tools the agent exposes (built-ins that mislead — e.g. write/delegate — disabled where the API allows).
+Tool descriptions + hard rules ("counts only from `list_documents`") + deepagents' planning loop; misroutes visible in traces, caught by acceptance-matrix evals. Note: deepagents' built-in `ls/grep/read_file` operate on a **virtual filesystem** and can't see the corpus; our tools are the only corpus path. As built, the built-ins remain enabled and a smoke test pins our `CORE_TOOLS` set (not the compiled agent's full surface — known limitation); excluding write/delegate built-ins via deepagents **Profiles** plus a compiled-surface assertion is planned hardening.
 
 ### ADR-8: Structure-aware chunking, two regimes
 Narrative docs → heading-bounded section chunks; flattened workbooks → sheet/row-group chunks from the **row layer** (padding excluded, rows integral); VVPR device-log appendices excluded from the index (still readable on demand). Fixed-size chunking is rejected: it shreds acceptance-criteria rows and floods the index with `| | |` fragments.

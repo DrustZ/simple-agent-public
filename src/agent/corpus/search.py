@@ -32,7 +32,8 @@ CREATE TABLE rows(
 );
 CREATE INDEX rows_doc ON rows(dir, t, r);
 CREATE TABLE refs(
-    from_dir TEXT, from_doc TEXT, from_rev TEXT, to_id TEXT, n INT, resolved INT
+    from_dir TEXT, from_doc TEXT, from_rev TEXT, to_id TEXT, n INT, resolved INT,
+    raw_ids TEXT, samples TEXT
 );
 CREATE INDEX refs_from ON refs(from_doc);
 CREATE INDEX refs_to ON refs(to_id);
@@ -119,18 +120,24 @@ def build_index(db_path: Path, converted: Path, manifest: dict) -> None:
         doc, _, rev = from_dir.partition("@")
         return (from_dir, e.get("from_doc", doc),
                 e.get("from_rev", rev.split(".")[0]), e["to_id"], e["n"],
-                int(e["resolved"]))
+                int(e["resolved"]),
+                json.dumps(e.get("raw_ids", []), ensure_ascii=False),
+                json.dumps(e.get("samples", []), ensure_ascii=False))
 
-    with (converted / "refs.jsonl").open() as f:
-        con.executemany("INSERT INTO refs VALUES(?,?,?,?,?,?)",
-                        [_edge_row(json.loads(line)) for line in f])
+    dup_set = {d["dir"] for d in docs if d["duplicate_of"]}
+    with (converted / "refs.jsonl").open(encoding="utf-8") as f:
+        con.executemany("INSERT INTO refs VALUES(?,?,?,?,?,?,?,?)",
+                        [_edge_row(e) for e in map(json.loads, f)
+                         if e["from"] not in dup_set])
 
     for d in docs:
-        if not d["searchable"]:
+        # duplicates stay in the documents catalog but never in the index —
+        # indexing VVPR-SWV-027@B.1 alongside @B doubles every hit and mention
+        if not d["searchable"] or d["duplicate_of"]:
             continue
         base = (d["doc_id"], d["revision"], d["dir"], d["doc_type"], d["file_status"])
         # narrative sections from the markdown projection
-        md_body = (converted / d["dir"] / "document.md").read_text()
+        md_body = (converted / d["dir"] / "document.md").read_text(encoding="utf-8")
         md_body = md_body.split("---\n", 2)[-1]
         for section, off, text in _section_chunks(md_body):
             if text.strip():
@@ -142,7 +149,7 @@ def build_index(db_path: Path, converted: Path, manifest: dict) -> None:
         tdir = converted / d["dir"] / "tables"
         if tdir.exists():
             for tpath in sorted(tdir.glob("table-*.jsonl")):
-                rows = [json.loads(line) for line in tpath.open()]
+                rows = [json.loads(line) for line in tpath.open(encoding="utf-8")]
                 for row in rows:
                     con.execute(
                         "INSERT INTO rows VALUES(?,?,?,?,?,?,?)",
@@ -150,8 +157,13 @@ def build_index(db_path: Path, converted: Path, manifest: dict) -> None:
                          row["section"], json.dumps(row["cells"], ensure_ascii=False)))
                 for i in range(0, len(rows), ROW_GROUP_SIZE):
                     grp = rows[i:i + ROW_GROUP_SIZE]
+                    # effective text: vMerge continuation rows inherit their
+                    # restart cell's value, so a chunk starting mid-merge still
+                    # carries the Requirement-ID it belongs to
                     text = "\n".join(
-                        " | ".join(c["text"] for c in row["cells"] if c["text"])
+                        " | ".join((c.get("eff") or c["text"])
+                                   for c in row["cells"]
+                                   if c.get("eff") or c["text"])
                         for row in grp)
                     if text.strip():
                         con.execute(

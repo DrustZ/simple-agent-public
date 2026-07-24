@@ -22,10 +22,16 @@
 
 ## 2. The implemented three-tier harness
 
+**Maturity legend — be precise about what each item is** (a single assertion is
+not a measured metric):
+`[INV]` implemented invariant · `[CASE]` implemented single-case check ·
+`[METRIC]` measured aggregate metric over a case set · `[BACKLOG]` designed,
+not yet implemented.
+
 | Tier | Tests | Ground truth | Cost / run | Runs |
 |---|---|---|---|---|
-| 1 — Catalog invariants | 11 | generated `stats.json` × independent recount of raw files | ~0.7s, $0 | every `pytest`, CI |
-| 2 — R1–R7 acceptance matrix | 19 | expected doc/rev/row sets per query pattern, forbidden results, exhaustiveness flags | ~1s, $0 | every `pytest`, CI |
+| 1 — Catalog invariants | 11 | generated `stats.json` × independent recount of raw files | <1s, $0 | every `pytest`, CI |
+| 2 — Acceptance matrix + regressions | 32 | expected doc/rev/row sets per pattern, forbidden results, exhaustiveness flags, adversarial-review regressions | <1s, $0 | every `pytest`, CI |
 | 3 — E2E agent traps | 5 | parsed count claims, absence honesty, ghost-revision recovery, citation resolution | ~3–5 min, ~$1–2 | `RUN_LLM_EVALS=1`, pre-demo / nightly |
 
 Design details worth defending:
@@ -44,29 +50,35 @@ Design details worth defending:
 
 ## 3. Metrics per query pattern
 
-| Pattern | Metric | Threshold | Implemented |
+| Pattern | Metric | Threshold | Status (honest) |
 |---|---|---|---|
-| R1 known-item | top-1 accuracy on exact IDs; MRR@2 on typo'd/fuzzy queries; preferred-revision accuracy (never obsolete unless asked) | 1.0 / ≥0.9 / 1.0 | ✅ Tier 2 |
-| R2 exploratory | set precision & recall vs catalog-derived answer set; exhaustiveness flag correctness | 1.0 (catalog-derived) | ✅ Tier 2 |
-| R3 compliance | snapshot-completeness edge recall (dangling refs found); **abstention correctness** (no regulatory verdict without clause set) | 1.0 / required | ✅ / Tier 3 manual check |
-| R4 extraction | row/field exact match (Req-ID stays with its criteria & result); source-record recall across all qualifying docs | 1.0 | ✅ Tier 2 |
-| R5 revision | ghost-revision recovery (C/D from history rows); change-payload match (ECR refs) | 1.0 | ✅ Tier 2 |
-| R6 traceability | edge recall per hop; dangling-target detection; path completeness | ≥0.8 path recall | ✅ Tier 2 |
-| R7 enumeration | exact count per set semantics; full ID list; "never counted from top-k" (tool-trace check) | exact | ✅ Tiers 2+3 |
-| Citations | locator validity; span integrity (hash prefix); claim-citation coverage; obsolete marking | 1.0 / 1.0 / ≥0.9 / 1.0 | ✅ partial (coverage judge = backlog) |
+| R1 known-item | top-1 accuracy on exact IDs; typo'd/fuzzy hit@2; preferred-revision accuracy (never obsolete unless asked) | 1.0 / hit@2 / 1.0 | `[CASE]` exact-ID, one typo case, BOM disambiguation; MRR over a query *set* is `[METRIC-BACKLOG]` |
+| R2 exploratory | set precision & recall vs catalog-derived answer set (exact-set equality, catches false positives); exhaustiveness flag | exact set | `[CASE]` risk survey exact-set + SWV separability; multi-topic P/R aggregate is `[BACKLOG]` |
+| R3 compliance | snapshot-completeness dangling detection; **abstention correctness** (no regulatory verdict without clause set) | required | `[CASE]` dangling refs + obsolete-literal; abstention asserted only in Tier 3 wording checks — rubric-based abstention eval `[BACKLOG]` |
+| R4 extraction | anchor-recall across all four review records; row-integral locator readability | 1.0 | `[CASE]`; field-level exact-match extraction diff is `[BACKLOG]` |
+| R5 revision | ghost-revision recovery (C/D from history rows, ECR refs); form-template lineage excluded | 1.0 | `[INV]`+`[CASE]` |
+| R6 traceability | key-hop presence (URRA/VVAM cite RSK_R230; 3P-P01-28 dangling); typo-edge resolution | required | `[CASE]`; full gold-path recall computation is `[BACKLOG]` (needs a labeled path set) |
+| R7 enumeration | exact count per set semantics; full ID list; pagination round-trip | exact | `[INV]`+`[CASE]` |
+| Citations | locator validity; span-prefix integrity; obsolete marking | 1.0 | `[CASE]` locator validity incl. negative cases; span-hash *recomputation*, claim-support entailment, claim-coverage rate, tool-trace count checks — all `[BACKLOG]` (designed in §3.1) |
 
-**Claim-support judging (backlog, designed):** an `opus-4-8` judge scores each
-(claim, evidence_span) pair `supports / partially / contradicts / unrelated`.
-Judge quality is itself validated on ~30 human-audited pairs before trusting it
-(judge-human agreement ≥ 90%); judge runs are sampled (not exhaustive) to
-control cost. LLM-judge is used ONLY where determinism can't reach: claim
-support and answer completeness — never for counts or citation validity.
+### 3.1 Claim-support judging `[BACKLOG]`
+
+An `opus-4-8` judge scores each (claim, evidence_span) pair
+`supports / partially / contradicts / unrelated`. Judge quality is itself
+validated on ~30 human-audited pairs before trusting it (judge–human agreement
+≥ 90% required — **judge calibration is part of the backlog, not assumed**);
+judge runs are sampled to control cost. LLM-judge is used ONLY where
+determinism can't reach: claim support and answer completeness — never for
+counts or citation validity. This closes the known gap that a wrong claim
+paired with a real document currently passes citation checks.
 
 ## 4. Cost, latency, and model-choice evaluation
 
-**Instrumentation:** LangChain callbacks record per-query token usage, tool-call
-count, wall-clock; the eval harness emits a `metrics.jsonl` per run so cost
-regressions are diffable like test failures.
+**Instrumentation `[BACKLOG]`:** LangChain callbacks record per-query token
+usage, tool-call count, wall-clock; the eval harness emits a `metrics.jsonl`
+per run so cost regressions are diffable like test failures. (Not yet wired —
+today's cost figures are estimates from observed runs, and should be labeled
+as such until this lands.)
 
 | What we track | Guardrail (fail the run if exceeded) |
 |---|---|
@@ -75,15 +87,18 @@ regressions are diffable like test failures.
 | $ / query (dev model) | R1/R7 ≤ $0.05; R6 ≤ $0.5 |
 | p50 / p95 latency | pattern-specific; agentic p95 ≤ 90s |
 
-**Model-choice methodology:** run the *same* acceptance matrix across a model
-grid and pick per-role winners on pass-rate-per-dollar, not vibes:
+**Model-choice methodology:** the current assignment is an **initial policy**,
+to be validated by running the *same* fixed acceptance set across a model grid
+and comparing pass rate, cost, and latency per role (Anthropic's own guidance:
+benchmark on your actual task, don't extrapolate). The grid itself is
+`[BACKLOG]`; today's choices rest on the Tier-3 runs we have:
 
-| Role | Candidates | Selection signal |
+| Role | Initial policy | Validation signal (planned grid) |
 |---|---|---|
-| tool loop (search agent) | haiku-4.5 / sonnet-5 | Tier-3 pass rate; tool-discipline failures (counting from snippets) are the discriminator — sonnet-5 chosen: haiku loses discipline on multi-hop R6 |
-| synthesis / walkthrough | sonnet-5 / opus-4-8 | citation coverage + completeness on R4/R6 |
-| judge | opus-4-8 | agreement with human audit set |
-| embeddings (P2) | voyage / openai-small / bge (self-host) | recall@20 on gold set; $/1M tokens; **residency** (see §6) |
+| tool loop (search agent) | sonnet-5 | Tier-3 pass rate + tool-discipline failures (counting from snippets) vs haiku-4.5 |
+| synthesis / walkthrough | sonnet-5, opus-4-8 for demos | citation coverage + completeness on R4/R6 |
+| judge | opus-4-8 | agreement with human audit set (calibration required before use) |
+| embeddings (P2) | undecided | recall@20 on gold set; $/1M tokens; **residency** (see §6) |
 
 **Technical-tradeoff evaluation (embedding vs lexical, ablations):** the same
 Tier-2 matrix is the A/B harness. Retrieval backend is swappable behind

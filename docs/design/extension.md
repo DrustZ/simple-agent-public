@@ -13,11 +13,27 @@
 | Users | 1 | 1k–100k queries/day, multi-tenant, ACL-scoped |
 | Freshness | one-shot ingest | continuous connector sync |
 
-**What survives unchanged (the point of the layering):** the deterministic
-contracts (count semantics, evidence locators, revision uncertainty, scoped
-abstention), the 5-tool API, the playbook prompt, the eval philosophy, and the
-two-layer data model (catalog + rows + text index). `CorpusStore` is a facade:
-scale work is *backend replacement*, not redesign.
+**What survives is the business-semantic contract, not the runtime protocol.**
+The deterministic contracts (count semantics, evidence locators, revision
+uncertainty, scoped abstention), the 5-tool *semantics*, the playbook prompt,
+and the eval philosophy carry over. The runtime interface does NOT: today's
+code has a process-global `CorpusStore` singleton (`tools.py:get_store`), a
+module-global agent with no authentication and `CORS=*` (`server.py`), sync
+sqlite calls, and transparent integer cursors. Cloud tools become
+**request-scoped and async**:
+
+```
+SearchContext {
+  tenant_id, principal_id, entitlement_version,
+  snapshot_id, deadline, trace_id
+}
+```
+
+Every tool call takes a SearchContext; add connection pooling, opaque signed
+cursors (they encode snapshot + scope, so clients can't forge offsets across
+snapshots), timeouts + cancellation propagated from `deadline`, per-tenant
+quotas, and a structured error protocol (retryable vs terminal, with trace
+IDs). That is a re-plumbing of the tool layer around unchanged semantics.
 
 ## 2. The core pattern at scale: scope → materialize a subproject → run the trial design on it
 
@@ -37,7 +53,12 @@ Stage B: MATERIALIZED WORKING SET ("subproject")
   = exactly what converted_md/ + corpus.db are in this repo, built on ~3k docs:
     catalog slice + row slice + scoped FTS/vector index + refs subgraph,
     pinned to a snapshot_id (our corpus_version)
-  cached per (tenant, project, query-session); TTL + invalidation on sync events
+  cache key MUST include the principal's access, not just the data:
+    tenant_id + entitlement_digest + snapshot_id
+    + query/scope + model/prompt/policy_version
+  ACL changes invalidate affected entries; on any cache hit, every citation's
+  access is RE-VERIFIED against current entitlements before serving — a cached
+  answer must never leak a document the user lost (or never had) access to
 
 Stage C: the trial's agentic loop runs UNCHANGED against the working set
   list_documents / search_corpus / read_passages / revision_history / trace
@@ -125,9 +146,13 @@ synthesis).
   see — prompt-level filtering is not a security boundary.
 - **Tenant isolation:** per-tenant indexes/partitions and encryption keys; no
   cross-tenant embedding space; deployable in-VPC for regulated customers.
-- **Auditability for free:** the citation contract (snapshot ID + doc + rev +
-  row locator + span hash) doubles as an audit log — in a QMS context this is
-  a product feature (21 CFR Part 11-friendly evidence trail), not overhead.
+- **Evidence traceability ≠ audit trail:** the citation contract (snapshot ID +
+  doc + rev + row locator + span hash) provides *evidence traceability* for
+  answers. A regulated deployment additionally requires a separate validated,
+  append-only **operational audit trail** — 21 CFR Part 11 also covers identity
+  management, secure timestamps, change records, system validation, record
+  retention, and electronic signatures, none of which a citation format
+  satisfies by itself.
 - **Model boundary:** LLM/judge endpoints inside the approved boundary
   (Bedrock/Vertex private endpoints or self-hosted); no training on customer
   data; evals run in-boundary (see eval.md §6).
@@ -144,15 +169,19 @@ current/obsolete metadata, upgrading our filename heuristics to
 `preferred_with_evidence` from the system of record — the 4-state model
 already has the slot for it.
 
-## 8. Sequencing (how we'd actually roll this out)
+## 8. Local → cloud roadmap (stages with launch gates)
 
-1. **Lift the facade:** `CorpusStore` on Postgres+OpenSearch, one tenant, one
-   project (≈ trial scale, cloud latency). All 35 evals must stay green.
-2. **Connector ingestion + snapshots** (SharePoint first), auto eval-packs.
-3. **Stage-A scoping + working-set materialization**; enumeration answers gain
-   scope statements.
-4. **Query router + tiered serving + caches**; cost/latency dashboards per tier.
-5. **Selective embeddings + RRF** where the vocabulary-mismatch eval set proves
-   the gap (eval.md §4); reranker after that.
-6. **Scale-out and multi-domain onboarding** (regulatory/literature domains
-   reuse the same contracts; only ingest adapters differ).
+| Stage | Core evolution | Launch gate |
+|---|---|---|
+| 0. Contract hardening | SearchContext, snapshot pinning, ACL hooks, span hashes, opaque cursors, structured error protocol | local & cloud pass the SAME contract test suite |
+| 1. Single-tenant shadow | object store + Postgres catalog + versioned OpenSearch index behind `CorpusStore` | counts / revision resolution / citations at 100% parity with local |
+| 2. Incremental ingestion | webhooks + delta checkpoints, tombstones, ACL-change events, DLQ, replay | create / update / delete / rename / ACL-change all covered by sync tests |
+| 3. Multi-tenant security | authN/authZ, row/doc-level security, KMS per tenant, ACL-aware caches, tenant cells | zero tolerance on unauthorized-retrieval tests |
+| 4. Scaled retrieval | exact scoping separated from approximate evidence search; BM25 → RRF hybrid → reranker | held-out Recall@k, p95 latency, cost per query all at target |
+| 5. Durable workflows | queued deep reports, checkpoints, retry/cancel, human approval steps | failure-recovery drills + budget SLOs pass |
+| 6. Scale / DR | shard/cell architecture, multi-region, backup/restore, rollback | RPO/RTO targets + failure drills pass |
+
+**Multi-agent is deliberately NOT the default scaling strategy.** Scale the
+data plane, parallel tool calls, and deterministic fast paths first; reserve
+bounded specialist workers for independently-partitionable long jobs (deep
+reports), where checkpointing and budgets are enforceable.
