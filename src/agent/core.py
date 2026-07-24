@@ -23,7 +23,16 @@ def make_agent(
     Returns:
         A compiled LangGraph agent supporting .invoke(), .stream(), .astream().
     """
-    model = init_chat_model(model_str)
+    # display="summarized" returns readable reasoning summaries. The default is
+    # "omitted" on this model family, which yields signed-but-EMPTY thinking
+    # blocks — those are unusable in the UI and, more importantly, break the
+    # token-streaming round trip (langchain-anthropic serializes them without
+    # the required `thinking` field -> 400). Anthropic's guidance is to pass
+    # thinking blocks back unchanged, so this is the supported fix rather than
+    # stripping them. `display` controls visibility only; thinking happens and
+    # is billed the same either way.
+    model = init_chat_model(
+        model_str, thinking={"type": "adaptive", "display": "summarized"})
     return create_deep_agent(
         model=model,
         tools=CORE_TOOLS,

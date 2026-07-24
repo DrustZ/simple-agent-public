@@ -91,7 +91,10 @@ def doc(doc_id: str, rev: str | None = None, locator: str | None = None,
     s = get_store()
     try:
         if not locator:
-            return s.read(doc_id, rev=rev)
+            out = s.read(doc_id, rev=rev)
+            if "error" in out and "not a doc ID" in out["error"]:
+                return _absence_dossier(doc_id) or out
+            return out
         if locator.startswith("t:"):
             parts = locator.split(":")
             tno = int(parts[1])
@@ -120,15 +123,42 @@ def doc(doc_id: str, rev: str | None = None, locator: str | None = None,
         return {"error": f"invalid citation locator: {e}"}
 
 
+def _absence_dossier(doc_id: str) -> dict | None:
+    """For an ID with no file, return WHY it has no file and who cites it.
+
+    Hundreds of IDs are referenced in bodies without existing as files (the
+    predecessor project, most ECR numbers, several 3P reports). Clicking one
+    must not read as a broken link — 'referenced 1023x, never delivered' is a
+    real, reportable QMS finding, so serve it as content, not as an error.
+    """
+    s = get_store()
+    t = s.trace(doc_id, direction="in")
+    kind = (t.get("target") or {}).get("kind")
+    if kind not in ("referenced_but_missing", "unseen"):
+        return None
+    incoming = t.get("incoming") or []
+    return {"doc_id": t.get("id", doc_id), "absent": True, "kind": kind,
+            "title": None, "status": None,
+            "total_mentions": sum(e.get("mentions", 0) for e in incoming),
+            "cited_by": incoming[:50],
+            "cited_by_count": len(incoming),
+            "note": (t.get("target") or {}).get("note"),
+            "corpus_version": s.corpus_version}
+
+
 @app.get("/doc/{doc_id}/markdown")
 def doc_markdown(doc_id: str, rev: str | None = None, locator: str | None = None,
                  window_start: int | None = None):
     """Whole-document rendered-markdown view for the UI: full projection body
     (or a window around the cited location for giant documents), metadata +
-    paths, and an anchor for scroll/highlight."""
+    paths, and an anchor for scroll/highlight. IDs that exist only as
+    references return an absence dossier instead of an error."""
     try:
-        return get_store().document_markdown(doc_id, rev=rev, locator=locator,
-                                             window_start=window_start)
+        out = get_store().document_markdown(doc_id, rev=rev, locator=locator,
+                                            window_start=window_start)
+        if "error" in out and "not a doc ID" in out["error"]:
+            return _absence_dossier(doc_id) or out
+        return out
     except (ValueError, KeyError, IndexError) as e:
         return {"error": f"invalid request: {e}"}
 
@@ -149,15 +179,38 @@ async def chat_stream(req: ChatRequest):
     def sse(event: dict) -> str:
         return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
+    def _deltas(token) -> tuple[str, str]:
+        """(text_delta, thinking_delta) from one streamed chunk."""
+        c = getattr(token, "content", None)
+        if isinstance(c, str):
+            return c, ""
+        if not isinstance(c, list):
+            return "", ""
+        text = "".join(b.get("text", "") for b in c
+                       if isinstance(b, dict) and b.get("type") == "text")
+        think = "".join(b.get("thinking", "") for b in c
+                        if isinstance(b, dict) and b.get("type") == "thinking")
+        return text, think
+
     async def gen():
         yield sse({"type": "status", "state": "thinking"})
         final = ""
         try:
-            async for chunk in agent.astream({"messages": messages},
-                                             config={"recursion_limit": 80},
-                                             stream_mode="updates"):
-                for node, payload in (chunk or {}).items():
-                    msgs = (payload or {}).get("messages") or []
+            # multi-mode: "updates" gives complete tool calls/results,
+            # "messages" gives token-level text + summarized reasoning
+            async for mode, payload in agent.astream(
+                    {"messages": messages}, config={"recursion_limit": 80},
+                    stream_mode=["updates", "messages"]):
+                if mode == "messages":
+                    tok = payload[0] if isinstance(payload, tuple) else payload
+                    text_d, think_d = _deltas(tok)
+                    if think_d:
+                        yield sse({"type": "reasoning", "delta": think_d})
+                    if text_d:
+                        yield sse({"type": "token", "delta": text_d})
+                    continue
+                for node, upd in (payload or {}).items():
+                    msgs = (upd or {}).get("messages") or []
                     if not isinstance(msgs, list):
                         msgs = [msgs]
                     for msg in msgs:
