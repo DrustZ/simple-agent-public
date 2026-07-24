@@ -1093,7 +1093,12 @@ const container = dom.window.document.getElementById('root')
   const nameInput = container.querySelector('.conv-rename')
   check('rename shows an inline input', !!nameInput)
   await act(async () => {
-    nameInput.value = 'BOM investigation'
+    // React tracks the value node, so set through the native setter.
+    const setValue = Object.getOwnPropertyDescriptor(
+      dom.window.HTMLInputElement.prototype,
+      'value'
+    ).set
+    setValue.call(nameInput, 'BOM investigation')
     nameInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
     nameInput.dispatchEvent(
       new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true })
@@ -1181,8 +1186,16 @@ const container = dom.window.document.getElementById('root')
   })
 
   const sidebar = () => container.querySelector('[data-testid="sidebar"]')
-  const mouse = (el, type) =>
-    el.dispatchEvent(new dom.window.MouseEvent(type, { bubbles: false, cancelable: true }))
+  // React synthesizes onMouseEnter/onMouseLeave from delegated mouseover/mouseout.
+  const outside = dom.window.document.body
+  const mouse = (el, kind) =>
+    el.dispatchEvent(
+      new dom.window.MouseEvent(kind === 'mouseenter' ? 'mouseover' : 'mouseout', {
+        bubbles: true,
+        cancelable: true,
+        relatedTarget: outside,
+      })
+    )
 
   check('sidebar starts expanded (pinned)', !sidebar().classList.contains('sidebar-railed'))
   check('no rail icons while expanded', !container.querySelector('.rail'))

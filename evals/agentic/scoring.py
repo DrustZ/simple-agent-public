@@ -243,11 +243,17 @@ def _score_answer_check(check: AnswerCheck, answer: str) -> tuple[bool, str]:
 def extract_citations(answer: str) -> list[dict[str, str]]:
     citations = []
     for match in _CITATION_RE.finditer(answer):
+        # Models commonly use typographic dashes in row ranges.  They are
+        # semantically the same locator as ``r:1-4`` and the UI/store accepts
+        # the canonical ASCII spelling.  Preserve ``raw`` for claim linkage.
+        locator = match.group("locator").strip().translate(
+            str.maketrans({"\u2013": "-", "\u2014": "-", "\u2212": "-"})
+        )
         citations.append(
             {
                 "doc_id": match.group("doc").upper(),
                 "rev": match.group("rev").upper(),
-                "locator": match.group("locator").strip(),
+                "locator": locator,
                 "raw": match.group(0),
             }
         )
@@ -295,6 +301,74 @@ def _locator_within(actual: str, expected: str) -> bool:
     return expected_lo <= actual_lo and actual_hi <= expected_hi
 
 
+def _walk_citations(value: Any):
+    """Yield structured citations from an already parsed tool result."""
+    if isinstance(value, dict):
+        if {"doc_id", "locator"} <= value.keys() and (
+            "rev" in value or "revision" in value
+        ):
+            yield value
+        for child in value.values():
+            yield from _walk_citations(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_citations(child)
+
+
+def _locators_cover(target: str, observed: Iterable[str]) -> bool:
+    """Whether observed locator spans jointly cover every row in ``target``."""
+    observed = [
+        str(locator).strip().translate(
+            str.maketrans({"\u2013": "-", "\u2014": "-", "\u2212": "-"})
+        )
+        for locator in observed
+    ]
+    if target in observed:
+        return True
+    target_match = _ROW_LOCATOR_RE.fullmatch(target)
+    if not target_match:
+        return False
+    target_start = target_match.group("start")
+    if target_start is None:
+        # A whole-container citation must itself have been observed.  A single
+        # row does not prove that the whole table/block was returned.
+        return False
+    target_kind = target_match.group("kind").lower()
+    target_container = target_match.group("container")
+    lo = int(target_start)
+    hi = int(target_match.group("end") or target_start)
+    covered: set[int] = set()
+    for locator in observed:
+        match = _ROW_LOCATOR_RE.fullmatch(locator)
+        if not match:
+            continue
+        if (
+            match.group("kind").lower() != target_kind
+            or match.group("container") != target_container
+        ):
+            continue
+        start = match.group("start")
+        if start is None:
+            return True
+        observed_lo = int(start)
+        observed_hi = int(match.group("end") or start)
+        covered.update(range(max(lo, observed_lo), min(hi, observed_hi) + 1))
+    return all(row in covered for row in range(lo, hi + 1))
+
+
+def _citation_observed(
+    citation: dict[str, Any], observed_citations: Iterable[dict[str, Any]]
+) -> bool:
+    """Accept exact provenance or complete row-range provenance from one run."""
+    doc_id, rev, locator = _citation_key(citation)
+    same_document = [
+        observed
+        for observed in observed_citations
+        if _citation_key(observed)[:2] == (doc_id, rev)
+    ]
+    return _locators_cover(locator, (str(c.get("locator", "")) for c in same_document))
+
+
 def _path_get(value: Any, path: tuple[str | int, ...]) -> Any:
     cur = value
     for part in path:
@@ -328,6 +402,14 @@ def _compare(actual: Any, op: str, expected: Any) -> bool:
         field = expected["field"]
         prefix = expected["prefix"]
         return sum(str(item.get(field, "")).startswith(prefix) for item in actual) == expected["count"]
+    if op == "item_contains":
+        if not isinstance(actual, list) or not isinstance(expected, dict):
+            return False
+        return any(
+            isinstance(item, dict)
+            and all(item.get(field) == value for field, value in expected.items())
+            for item in actual
+        )
     if op == "regex":
         return _matches(str(expected), _text(actual))
     if op == "truthy":
@@ -348,11 +430,66 @@ def _args_contain(actual: dict[str, Any], expected: dict[str, Any]) -> bool:
     return True
 
 
+def _read_output_matches(
+    event_output: Any, actual_args: dict[str, Any], expected_args: dict[str, Any]
+) -> bool:
+    """Match a read by evidence returned, not by one privileged call spelling.
+
+    ``read_passages(doc_id=X, locator=t:4)`` returns the same reviewed rows as
+    the narrower ``t:4:r:0-5`` request.  Revision may also be omitted when the
+    tool deterministically resolves it and reports the resolved revision.  We
+    accept those equivalent routes only when the structured output proves the
+    requested document, revision, and complete locator coverage.
+    """
+    if not isinstance(event_output, dict):
+        return False
+    ignored = {"doc_id", "rev", "locator"}
+    if not _args_contain(
+        actual_args,
+        {key: value for key, value in expected_args.items() if key not in ignored},
+    ):
+        return False
+    wanted_doc = str(expected_args.get("doc_id", "")).upper()
+    wanted_rev = str(expected_args.get("rev", "")).upper()
+    output_doc = str(event_output.get("doc_id", "")).upper()
+    output_rev = str(event_output.get("rev") or event_output.get("revision") or "").upper()
+    if wanted_doc and output_doc != wanted_doc:
+        return False
+    if wanted_rev and output_rev != wanted_rev:
+        return False
+    wanted_locator = str(expected_args.get("locator", ""))
+    if not wanted_locator:
+        return True
+    citations = [
+        citation
+        for citation in _walk_citations(event_output)
+        if (
+            not wanted_doc
+            or str(citation.get("doc_id", "")).upper() == wanted_doc
+        )
+        and (
+            not wanted_rev
+            or str(citation.get("rev") or citation.get("revision") or "").upper()
+            == wanted_rev
+        )
+    ]
+    return _locators_cover(
+        wanted_locator, (str(citation.get("locator", "")) for citation in citations)
+    )
+
+
 def _observation_passes(req: ObservationRequirement, run: EvalRun) -> tuple[bool, str]:
     matching = [
         event
         for event in run.tool_events
-        if event.name == req.tool and _args_contain(event.args, req.args_dict)
+        if event.name == req.tool
+        and (
+            _args_contain(event.args, req.args_dict)
+            or (
+                req.tool == "read_passages"
+                and _read_output_matches(event.output, event.args, req.args_dict)
+            )
+        )
     ]
     if not matching:
         return False, f"no {req.tool} call with args subset {req.args_dict}"
@@ -366,6 +503,40 @@ def _observation_passes(req: ObservationRequirement, run: EvalRun) -> tuple[bool
         except (KeyError, IndexError, TypeError):
             continue
     return False, f"matching call did not produce {req.op} {req.expected!r} at {req.path}"
+
+
+def _citation_claim_contexts(answer: str, raw: str) -> list[str]:
+    """Return local claim contexts, including a cited Markdown section.
+
+    A citation attached to ``### Four samples`` conventionally governs the
+    table immediately below that heading.  Treat that section as inline
+    linkage while keeping a citation parked in a trailing Sources list local
+    to that list.
+    """
+    contexts = [span for span in _spans(answer) if raw in span]
+    lines = answer.splitlines()
+    for index, line in enumerate(lines):
+        if raw not in line:
+            continue
+        if re.match(r"^\s*#{1,6}\s+", line):
+            end = index + 1
+            while end < len(lines) and not re.match(r"^\s*#{1,6}\s+", lines[end]):
+                end += 1
+            contexts.append("\n".join(lines[index:end]))
+        # A locator-only line directly below a Markdown table conventionally
+        # cites that table.  Link only the immediately preceding contiguous
+        # table, never a remote paragraph or trailing Sources list.
+        without_citations = _CITATION_RE.sub("", line).strip()
+        if not without_citations:
+            cursor = index - 1
+            while cursor >= 0 and not lines[cursor].strip():
+                cursor -= 1
+            if cursor >= 0 and lines[cursor].lstrip().startswith("|"):
+                start = cursor
+                while start > 0 and lines[start - 1].lstrip().startswith("|"):
+                    start -= 1
+                contexts.append("\n".join(lines[start:index + 1]))
+    return contexts
 
 
 def _dimension_score(checks: Iterable[CheckResult]) -> float:
@@ -520,17 +691,20 @@ def score_run(case: AgenticCase, run: EvalRun, store) -> EvalScore:
             "citation:syntax",
             "grounding",
             malformed == 0,
-            True,
+            # A bare ``[DOC Rev X]`` is a prompt-format defect but not false
+            # evidence when the case intentionally needs only a catalog/graph
+            # observation (which has no locator).  Evidence-bearing cases keep
+            # malformed syntax as a hard gate.
+            case.min_valid_citations > 0 or case.required_source_count > 0,
             1.0,
             f"citation-like strings={len(citation_like)}, fully parsed={len(parsed_citations)}",
         )
     )
-    observed_keys = {_citation_key(c) for c in run.observed_citations}
     valid_citations: list[dict[str, str]] = []
     for index, citation in enumerate(parsed_citations):
         resolution = store.resolve_citation(citation)
         valid = bool(resolution.get("valid"))
-        lineage = _citation_key(citation) in observed_keys
+        lineage = _citation_observed(citation, run.observed_citations)
         checks.append(
             CheckResult(
                 f"citation:{index}:valid",
@@ -596,8 +770,7 @@ def score_run(case: AgenticCase, run: EvalRun, store) -> EvalScore:
                 continue
             answer_spans = [
                 _CITATION_RE.sub("", span)
-                for span in _spans(answer)
-                if citation["raw"] in span
+                for span in _citation_claim_contexts(answer, citation["raw"])
             ]
             # The production prompt requires inline claim citations.  A valid
             # locator parked in an unrelated Sources list is provenance, but it
@@ -715,11 +888,16 @@ def score_run(case: AgenticCase, run: EvalRun, store) -> EvalScore:
     checks.append(
         CheckResult(
             "tool:no_errors",
-            "trajectory",
+            "efficiency",
             not errors,
-            True,
+            False,
             1.0,
-            f"tool errors={[(e.name, e.error) for e in errors]}",
+            (
+                "no tool errors"
+                if not errors
+                else "recovered/contained tool errors="
+                f"{[(e.name, e.error) for e in errors]}"
+            ),
         )
     )
 
@@ -775,6 +953,15 @@ def score_run(case: AgenticCase, run: EvalRun, store) -> EvalScore:
         reasons.insert(0, f"run error: {run.error}")
     if total < case.pass_threshold:
         reasons.append(f"total {total:.3f} < threshold {case.pass_threshold:.3f}")
+    for dimension, floor in (
+        ("factual", 0.85),
+        ("grounding", 0.80),
+        ("trajectory", 0.75),
+    ):
+        if dimensions[dimension] < floor:
+            reasons.append(
+                f"{dimension} {dimensions[dimension]:.3f} < floor {floor:.3f}"
+            )
     return EvalScore(case.id, passed, round(total, 6), dimensions, checks, reasons)
 
 

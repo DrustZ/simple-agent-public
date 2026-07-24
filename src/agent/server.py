@@ -49,7 +49,9 @@ def _agent(model_str: str | None):
 
 
 class Message(BaseModel):
-    role: Literal["system", "user", "assistant"]
+    # The server owns the regulated-domain system prompt.  Clients may replay
+    # conversation turns, but cannot inject a competing system instruction.
+    role: Literal["user", "assistant"]
     content: str = Field(min_length=1)
 
 

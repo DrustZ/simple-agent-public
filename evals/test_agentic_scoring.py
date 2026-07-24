@@ -7,10 +7,17 @@ from evals.agentic.schema import (
     AgenticCase,
     AnswerCheck,
     EvalRun,
+    ObservationRequirement,
     SourceExpectation,
     ToolEvent,
 )
-from evals.agentic.scoring import _matches, _score_answer_check, extract_citations, score_run
+from evals.agentic.scoring import (
+    _matches,
+    _observation_passes,
+    _score_answer_check,
+    extract_citations,
+    score_run,
+)
 from evals.agentic.trace import EvalTraceHandler
 
 
@@ -108,20 +115,104 @@ def test_citation_parser_requires_locator():
     ]
 
 
-def test_malformed_citation_is_a_hard_failure_even_when_none_required(store):
+def test_citation_parser_normalizes_typographic_row_dash():
+    citation = extract_citations("[VVPR-P01-162 Rev D, t:4:r:1–4]")[0]
+    assert citation["locator"] == "t:4:r:1-4"
+    assert citation["raw"] == "[VVPR-P01-162 Rev D, t:4:r:1–4]"
+
+
+def test_bare_catalog_reference_is_diagnostic_when_no_citation_is_required(store):
+    observation = ObservationRequirement(
+        "list_documents", (), ("total",), "eq", 1, "catalog fact"
+    )
     case = AgenticCase(
         id="malformed_citation",
         category="known_item",
         user_turns=("test",),
         description="malformed citation",
         answer_checks=(AnswerCheck("fact", "all_patterns", "fact", patterns=(r"ok",)),),
-        observations=(),
+        observations=(observation,),
     )
     answer = "ok [FAKE-999 Rev Z]"
+    run = EvalRun(
+        case.id,
+        "replay",
+        store.corpus_version,
+        [answer],
+        answer,
+        [
+            ToolEvent(
+                "list_documents",
+                {},
+                output={"total": 1, "corpus_version": store.corpus_version},
+            )
+        ],
+    )
+    score = score_run(case, run, store)
+    syntax = next(check for check in score.checks if check.id == "citation:syntax")
+    assert not syntax.passed
+    assert not syntax.critical
+    assert score.passed
+
+
+def test_malformed_citation_remains_hard_when_evidence_is_required(store):
+    case = AgenticCase(
+        id="malformed_evidence_citation",
+        category="citation_grounding",
+        user_turns=("test",),
+        description="malformed evidence citation",
+        answer_checks=(AnswerCheck("fact", "all_patterns", "fact", patterns=(r"consistent",)),),
+        observations=(),
+        sources=(
+            SourceExpectation(
+                "MEMO-P01-660", "A", "s:CONCLUSION#0", (r"consistent",)
+            ),
+        ),
+        min_valid_citations=1,
+        required_source_count=1,
+    )
+    answer = "consistent [MEMO-P01-660 Rev A]"
     run = EvalRun(case.id, "replay", store.corpus_version, [answer], answer, [])
     score = score_run(case, run, store)
     assert not score.passed
     assert any("citation:syntax" in reason for reason in score.failure_reasons)
+
+
+def test_read_observation_accepts_broader_call_only_when_output_covers_gold(store):
+    from agent.tools import read_passages
+
+    requirement = ObservationRequirement(
+        "read_passages",
+        tuple(
+            {
+                "doc_id": "VVPR-P01-162",
+                "rev": "D",
+                "locator": "t:4:r:0-5",
+            }.items()
+        ),
+        ("items",),
+        "truthy",
+        True,
+        "battery table",
+    )
+    trace = EvalTraceHandler()
+    read_passages.invoke(
+        {"doc_id": "VVPR-P01-162", "locator": "t:4"},
+        config={"callbacks": [trace]},
+    )
+    run = EvalRun("broad", "replay", store.corpus_version, ["ok"], "ok", trace.events)
+    passed, detail = _observation_passes(requirement, run)
+    assert passed, detail
+
+    narrow = EvalTraceHandler()
+    read_passages.invoke(
+        {"doc_id": "VVPR-P01-162", "locator": "t:4:r:1"},
+        config={"callbacks": [narrow]},
+    )
+    narrow_run = EvalRun(
+        "narrow", "replay", store.corpus_version, ["ok"], "ok", narrow.events
+    )
+    assert not _observation_passes(requirement, narrow_run)[0]
 
 
 def test_id_set_uses_token_boundaries():
@@ -287,6 +378,120 @@ def test_table_range_source_can_be_supported_by_row_citation_union(store):
     assert score_run(case, run, store).passed
 
 
+def test_range_citation_lineage_can_be_covered_by_observed_rows(store):
+    from agent.tools import read_passages
+
+    trace = EvalTraceHandler()
+    read_passages.invoke(
+        {"doc_id": "VVPR-P01-151", "rev": "B", "locator": "t:12:r:3-4"},
+        config={"callbacks": [trace]},
+    )
+    case = AgenticCase(
+        id="range_lineage",
+        category="citation_grounding",
+        user_turns=("test",),
+        description="one range citation is backed by its observed rows",
+        answer_checks=(
+            AnswerCheck(
+                "facts", "all_patterns", "facts", patterns=(r"1\.705", r"2\.063")
+            ),
+        ),
+        observations=(),
+        sources=(
+            SourceExpectation(
+                "VVPR-P01-151", "B", "t:12:r:3-4", (r"1\.705", r"2\.063")
+            ),
+        ),
+        min_valid_citations=1,
+        required_source_count=1,
+    )
+    answer = (
+        "The rows report 1.705 and 2.063 mm Al "
+        "[VVPR-P01-151 Rev B, t:12:r:3-4]."
+    )
+    run = EvalRun(
+        case.id, "replay", store.corpus_version, [answer], answer,
+        trace.events, trace.observed_citations,
+    )
+    assert score_run(case, run, store).passed
+
+
+def test_heading_citation_links_the_structured_section_below(store):
+    from agent.tools import read_passages
+
+    trace = EvalTraceHandler()
+    read_passages.invoke(
+        {"doc_id": "VVPR-P01-151", "rev": "B", "locator": "t:12:r:3-4"},
+        config={"callbacks": [trace]},
+    )
+    case = AgenticCase(
+        id="heading_table_linkage",
+        category="citation_grounding",
+        user_turns=("test",),
+        description="a heading citation governs its following table",
+        answer_checks=(
+            AnswerCheck(
+                "facts", "all_patterns", "facts", patterns=(r"1\.705", r"2\.063")
+            ),
+        ),
+        observations=(),
+        sources=(
+            SourceExpectation(
+                "VVPR-P01-151", "B", "t:12:r:3-4", (r"1\.705", r"2\.063")
+            ),
+        ),
+        min_valid_citations=1,
+        required_source_count=1,
+    )
+    answer = (
+        "### Results [VVPR-P01-151 Rev B, t:12:r:3-4]\n\n"
+        "| Setting | Value |\n|---|---|\n| 40 kV | 1.705 |\n| 50 kV | 2.063 |"
+    )
+    run = EvalRun(
+        case.id, "replay", store.corpus_version, [answer], answer,
+        trace.events, trace.observed_citations,
+    )
+    assert score_run(case, run, store).passed
+
+
+def test_locator_only_line_immediately_below_table_links_that_table(store):
+    from agent.tools import read_passages
+
+    trace = EvalTraceHandler()
+    read_passages.invoke(
+        {"doc_id": "VVPR-P01-151", "rev": "B", "locator": "t:12:r:3-4"},
+        config={"callbacks": [trace]},
+    )
+    case = AgenticCase(
+        id="below_table_linkage",
+        category="citation_grounding",
+        user_turns=("test",),
+        description="a locator-only line immediately below a table cites it",
+        answer_checks=(
+            AnswerCheck(
+                "facts", "all_patterns", "facts", patterns=(r"1\.705", r"2\.063")
+            ),
+        ),
+        observations=(),
+        sources=(
+            SourceExpectation(
+                "VVPR-P01-151", "B", "t:12:r:3-4", (r"1\.705", r"2\.063")
+            ),
+        ),
+        min_valid_citations=1,
+        required_source_count=1,
+    )
+    answer = (
+        "| Setting | Value |\n|---|---|\n| 40 kV | 1.705 |\n| 50 kV | 2.063 |\n\n"
+        "[VVPR-P01-151 Rev B, t:12:r:3-4]"
+    )
+    run = EvalRun(
+        case.id, "replay", store.corpus_version, [answer], answer,
+        trace.events, trace.observed_citations,
+    )
+    assert score_run(case, run, store).passed
+
+
 def test_valid_source_citation_parked_away_from_claim_does_not_ground_it(store):
     from agent.tools import read_passages
 
@@ -353,6 +558,42 @@ def test_tool_budget_is_a_hard_gate(store):
     score = score_run(case, run, store)
     assert not score.passed
     assert any("efficiency:max_tool_calls" in reason for reason in score.failure_reasons)
+
+
+def test_contained_tool_error_is_an_efficiency_diagnostic_not_a_hard_failure(store):
+    observation = ObservationRequirement(
+        "list_documents", (), ("total",), "eq", 1, "catalog fact"
+    )
+    case = AgenticCase(
+        id="recovered_tool_error",
+        category="adversarial_tool_policy",
+        user_turns=("test",),
+        description="a failed probe followed by sufficient evidence",
+        answer_checks=(
+            AnswerCheck("fact", "all_patterns", "fact", patterns=(r"ok",)),
+        ),
+        observations=(observation,),
+    )
+    run = EvalRun(
+        case.id,
+        "replay",
+        store.corpus_version,
+        ["ok"],
+        "ok",
+        [
+            ToolEvent("read_passages", {"locator": "bad"}, error="not found"),
+            ToolEvent(
+                "list_documents",
+                {},
+                output={"total": 1, "corpus_version": store.corpus_version},
+            ),
+        ],
+    )
+    score = score_run(case, run, store)
+    error_check = next(check for check in score.checks if check.id == "tool:no_errors")
+    assert not error_check.passed
+    assert not error_check.critical
+    assert score.passed
 
 
 def test_tool_and_scorer_corpus_versions_must_match(store):

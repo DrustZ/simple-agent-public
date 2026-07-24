@@ -1,33 +1,47 @@
-/* ---------- Tokens ---------- */
+/* ---------- Tokens ----------
+   Warm neutral system: panes separate by TONE, not by border lines.
+   Sidebar is a touch deeper than the chat canvas; cards sit slightly lighter. */
 :root {
-  --bg: #f8fafc;
-  --surface: #ffffff;
-  --surface-2: #f1f5f9;
-  --border: #e2e8f0;
-  --border-strong: #cbd5e1;
-  --text: #0f172a;
-  --text-2: #475569;
-  --text-3: #94a3b8;
-  --accent: #0d9488;
-  --accent-strong: #0f766e;
-  --accent-soft: #f0fdfa;
-  --accent-border: #99f6e4;
-  --warn-bg: #fffbeb;
-  --warn-border: #fcd34d;
-  --warn-text: #92400e;
-  --danger: #b91c1c;
-  --danger-bg: #fef2f2;
-  --danger-border: #fecaca;
-  --link: #2563eb;
-  --link-soft: #eff6ff;
-  --link-border: #93c5fd;
+  --bg: #faf9f5; /* chat canvas — warm off-white cream */
+  --sidebar-bg: #f0eee6; /* deeper than canvas, no divider needed */
+  --surface: #fffefb; /* raised cards / inputs */
+  --surface-2: #f2f0e9; /* subtle fills, code blocks */
+  --border: #e8e5db; /* hairline, only where genuinely needed */
+  --border-strong: #d7d3c6;
+  --text: #1f1e1d; /* warm near-black */
+  --text-2: #6b6a66; /* muted warm gray */
+  --text-3: #6e6c65; /* metadata — 4.5:1 on the sidebar tone */
+  --accent: #c96442; /* clay / terracotta */
+  --accent-strong: #a94f31;
+  --accent-soft: #f8ece6;
+  --accent-border: #eccdbe;
+  --accent-ring: rgba(201, 100, 66, 0.28);
+  /* Selection fills for list rows — tinted darker over the sidebar tone. */
+  --pill-active: rgba(60, 50, 40, 0.075);
+  --pill-hover: rgba(60, 50, 40, 0.038);
+  --warn-bg: #fdf4e3;
+  --warn-border: #e8c98a;
+  --warn-text: #8a5a16;
+  --danger: #a63b2f;
+  --danger-bg: #fbeeeb;
+  --danger-border: #eecdc6;
+  --link: #a94f31; /* citations: accent clay, 5.2:1 on canvas */
+  --link-soft: #f8ece6;
+  --link-border: #eccdbe;
   --radius: 12px;
   --radius-sm: 8px;
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
-  --shadow-md: 0 1px 3px rgba(15, 23, 42, 0.07), 0 4px 12px rgba(15, 23, 42, 0.05);
+  --shadow-sm: 0 1px 2px rgba(60, 50, 40, 0.04);
+  --shadow-md: 0 2px 6px rgba(60, 50, 40, 0.06), 0 10px 28px rgba(60, 50, 40, 0.07);
   --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial,
     sans-serif;
   --mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+}
+
+/* Accessible focus ring on every interactive element */
+:where(button, a, input, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
 }
 
 * {
@@ -63,8 +77,7 @@ body {
   position: relative;
   width: var(--side-w);
   flex-shrink: 0;
-  background: var(--surface);
-  border-right: 1px solid var(--border);
+  background: var(--sidebar-bg);
   transition: width 0.18s ease-out;
 }
 
@@ -75,8 +88,7 @@ body {
   width: var(--side-w);
   display: flex;
   flex-direction: column;
-  background: var(--surface);
-  border-right: 1px solid var(--border);
+  background: var(--sidebar-bg);
   overflow: hidden;
 }
 
@@ -90,7 +102,7 @@ body {
   transform: translateX(-100%);
   opacity: 0;
   pointer-events: none;
-  box-shadow: 12px 0 32px rgba(15, 23, 42, 0.16);
+  box-shadow: 6px 0 28px rgba(60, 50, 40, 0.10);
   transition: transform 0.18s ease-out, opacity 0.18s ease-out;
 }
 
@@ -110,7 +122,7 @@ body {
   align-items: center;
   gap: 8px;
   padding: 16px 0;
-  background: var(--surface);
+  background: var(--sidebar-bg);
 }
 
 .rail-btn {
@@ -143,8 +155,7 @@ body {
 }
 
 .sidebar-header {
-  padding: 16px 16px 12px;
-  border-bottom: 1px solid var(--border);
+  padding: 16px 16px 8px;
 }
 
 .brand {
@@ -183,47 +194,73 @@ body {
 }
 
 .pin-btn:hover {
-  background: var(--surface-2);
+  background: var(--pill-active);
   color: var(--text);
 }
 
+/* Ghost button, not a loud solid block */
 .new-chat-btn {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
   margin-top: 12px;
-  padding: 8px 12px;
+  padding: 8px 10px;
   font-family: var(--font);
   font-size: 13.5px;
-  font-weight: 600;
-  color: #fff;
-  background: var(--accent);
-  border: none;
+  font-weight: 500;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
   cursor: pointer;
-  transition: background 0.15s ease;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
 .new-chat-btn:hover {
-  background: var(--accent-strong);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-strong);
 }
 
-/* ---- Conversation list ---- */
+/* ---- Conversation list ----
+   Selection is a filled rounded pill (no borders, no left accent bar). */
 .conv-list {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 12px 10px;
+  padding: 8px 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .conv-list .section-label {
-  padding: 0 6px;
+  padding: 0 10px;
+  margin-bottom: 4px;
+}
+
+.conv-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.conv-group-label {
+  padding: 0 10px;
+  margin: 12px 0 4px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--text-3);
+}
+
+.conv-group:first-of-type .conv-group-label {
+  margin-top: 2px;
 }
 
 .conv-empty {
-  padding: 8px 6px;
+  padding: 6px 10px;
   font-size: 12.5px;
   line-height: 1.5;
   color: var(--text-3);
@@ -234,21 +271,16 @@ body {
   display: flex;
   align-items: center;
   border-radius: var(--radius-sm);
-  border-left: 2px solid transparent;
-  transition: background 0.15s ease;
+  transition: background 0.08s ease;
 }
 
 .conv-row:hover {
-  background: var(--surface-2);
+  background: var(--pill-hover);
 }
 
-.conv-row-active {
-  background: var(--accent-soft);
-  border-left-color: var(--accent);
-}
-
+.conv-row-active,
 .conv-row-active:hover {
-  background: var(--accent-soft);
+  background: var(--pill-active);
 }
 
 .conv-main {
@@ -257,34 +289,32 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 4px 7px 8px;
+  height: 33px;
+  padding: 6px 10px;
   font-family: var(--font);
   font-size: 13px;
+  line-height: 1.4;
   color: var(--text-2);
   background: none;
   border: none;
+  border-radius: var(--radius-sm);
   text-align: left;
   cursor: pointer;
 }
 
 .conv-row-active .conv-main {
-  color: var(--accent-strong);
-  font-weight: 600;
+  color: var(--text);
+  font-weight: 500;
 }
 
+/* Fade-out truncation instead of a hard ellipsis */
 .conv-title {
   flex: 1;
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.conv-time {
-  flex-shrink: 0;
-  font-size: 10.5px;
-  color: var(--text-3);
-  font-variant-numeric: tabular-nums;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
 }
 
 .conv-live {
@@ -296,28 +326,37 @@ body {
   animation: pulse 1.4s ease-in-out infinite;
 }
 
+/* Overlaid at the right edge so revealing it never shifts the title */
 .conv-menu-btn {
-  flex-shrink: 0;
-  width: 22px;
-  height: 22px;
-  margin-right: 4px;
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   font-size: 14px;
   line-height: 1;
-  color: var(--text-3);
+  color: var(--text-2);
   background: transparent;
   border: none;
-  border-radius: 5px;
+  border-radius: 6px;
   cursor: pointer;
   opacity: 0;
-  transition: opacity 0.15s ease, background 0.15s ease;
+  transition: opacity 0.08s ease, background 0.12s ease;
 }
 
 .conv-row:hover .conv-menu-btn,
-.conv-row-active .conv-menu-btn {
+.conv-row:focus-within .conv-menu-btn,
+.conv-menu-btn:focus-visible {
   opacity: 1;
+}
+
+.conv-menu-btn:hover {
+  background: var(--pill-active);
+  color: var(--text);
 }
 
 .conv-menu-btn:hover {
@@ -407,11 +446,7 @@ body {
   flex-shrink: 0;
   max-height: 52vh;
   overflow-y: auto;
-  border-top: 1px solid var(--border);
-}
-
-.side-section + .side-section {
-  border-top: 1px solid var(--border);
+  padding: 4px 8px 0;
 }
 
 .side-section-head {
@@ -419,7 +454,7 @@ body {
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 10px 14px;
+  padding: 8px 10px;
   font-family: var(--font);
   font-size: 11px;
   font-weight: 600;
@@ -428,13 +463,14 @@ body {
   color: var(--text-3);
   background: none;
   border: none;
+  border-radius: var(--radius-sm);
   text-align: left;
   cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 
 .side-section-head:hover {
-  background: var(--surface-2);
+  background: var(--pill-hover);
   color: var(--text-2);
 }
 
@@ -458,7 +494,7 @@ body {
 }
 
 .side-section-body {
-  padding: 4px 14px 14px;
+  padding: 4px 10px 12px;
   animation: fade-in 0.18s ease;
 }
 
@@ -497,8 +533,7 @@ body {
 
 .sidebar-footer {
   flex-shrink: 0;
-  padding: 10px 14px;
-  border-top: 1px solid var(--border);
+  padding: 10px 16px 14px;
   font-size: 11px;
   color: var(--text-3);
 }
@@ -665,7 +700,7 @@ body {
 }
 
 .chat-inner {
-  max-width: 840px;
+  max-width: 72ch;
   margin: 0 auto;
   padding: 32px 24px 24px;
 }
@@ -732,21 +767,20 @@ body {
   overflow-wrap: break-word;
 }
 
+/* User turn: soft filled pill in a warm tint */
 .bubble-user {
-  max-width: 72%;
-  background: var(--accent);
-  color: #fff;
-  border-bottom-right-radius: 4px;
+  max-width: 76%;
+  background: var(--accent-soft);
+  color: var(--text);
+  border-radius: 16px;
+  padding: 10px 16px;
   white-space: pre-wrap;
-  box-shadow: var(--shadow-sm);
 }
 
+/* Assistant turn: plain on canvas — no bubble, no box */
 .bubble-assistant {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-bottom-left-radius: 4px;
-  box-shadow: var(--shadow-sm);
-  padding: 16px 20px;
+  background: transparent;
+  padding: 2px 0;
 }
 
 .bubble-error {
@@ -1172,7 +1206,7 @@ body {
 .markdown pre {
   margin: 12px 0;
   padding: 12px 16px;
-  background: #0f172a;
+  background: #2b2825;
   border-radius: var(--radius-sm);
   overflow-x: auto;
 }
@@ -1181,7 +1215,7 @@ body {
   background: none;
   border: none;
   padding: 0;
-  color: #e2e8f0;
+  color: #ece8e1;
   font-size: 12.5px;
   line-height: 1.6;
 }
@@ -1220,7 +1254,7 @@ body {
 }
 
 .markdown tbody tr:hover {
-  background: #fafcfe;
+  background: var(--surface-2);
 }
 
 .markdown a {
@@ -1265,7 +1299,7 @@ body {
 
 .cite-ref:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.25);
+  box-shadow: 0 0 0 2px var(--accent-ring);
 }
 
 /* Bare document-ID links in prose — open the whole-document view */
@@ -1295,7 +1329,7 @@ body {
 
 .doc-link:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.2);
+  box-shadow: 0 0 0 3px var(--accent-ring);
 }
 
 /* Auto-generated numbered source list under each answer */
@@ -1344,7 +1378,7 @@ body {
 
 .cite-source-link:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.25);
+  box-shadow: 0 0 0 2px var(--accent-ring);
   border-radius: 3px;
 }
 
@@ -1364,19 +1398,18 @@ body {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #f59e0b;
+  background: var(--warn-border);
   margin-right: 2px;
 }
 
 /* ---------- Composer ---------- */
 .composer {
-  border-top: 1px solid var(--border);
-  background: var(--surface);
-  padding: 16px 24px;
+  background: var(--bg);
+  padding: 12px 24px 20px;
 }
 
 .composer-inner {
-  max-width: 840px;
+  max-width: 72ch;
   margin: 0 auto;
   display: flex;
   align-items: flex-end;
@@ -1393,9 +1426,9 @@ body {
   font-size: 14.5px;
   line-height: 1.45;
   color: var(--text);
-  background: var(--bg);
+  background: var(--surface);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   outline: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
@@ -1406,7 +1439,7 @@ body {
 
 .composer textarea:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(13, 148, 136, 0.14);
+  box-shadow: 0 0 0 3px var(--accent-ring);
 }
 
 .btn {
@@ -1429,16 +1462,17 @@ body {
 }
 
 .btn-send {
-  background: var(--accent);
+  background: var(--accent-strong);
   color: #fff;
 }
 
 .btn-send:hover:not(:disabled) {
-  background: var(--accent-strong);
+  background: #96452a;
 }
 
 .btn-send:disabled {
   background: var(--border-strong);
+  color: #fff;
   cursor: default;
 }
 
@@ -1486,7 +1520,7 @@ body {
 
 .viewer-resize:hover,
 .viewer-resize:active {
-  background: rgba(13, 148, 136, 0.22);
+  background: var(--accent-ring);
 }
 
 @keyframes viewer-in {
@@ -1738,7 +1772,7 @@ body {
 }
 
 .window-btn:hover:not(:disabled) {
-  background: #d6faf3;
+  background: #f2ded3;
 }
 
 .window-btn:disabled {
@@ -1897,7 +1931,7 @@ body {
 /* Cited-location highlight (applied to tr / p / li / headings) */
 .doc-hl {
   background: var(--warn-bg) !important;
-  box-shadow: inset 3px 0 0 #f59e0b;
+  box-shadow: inset 3px 0 0 var(--warn-border);
 }
 
 tr.doc-hl td,
@@ -1934,7 +1968,7 @@ tr.doc-hl th {
     bottom: 0;
     width: min(var(--viewer-w, 420px), 94vw);
     z-index: 40;
-    box-shadow: -12px 0 32px rgba(15, 23, 42, 0.14);
+    box-shadow: -6px 0 28px rgba(60, 50, 40, 0.10);
   }
 }
 
@@ -1953,7 +1987,7 @@ tr.doc-hl th {
     transform: translateX(-100%);
     opacity: 0;
     pointer-events: none;
-    box-shadow: 12px 0 32px rgba(15, 23, 42, 0.16);
+    box-shadow: 6px 0 28px rgba(60, 50, 40, 0.10);
     transition: transform 0.18s ease-out, opacity 0.18s ease-out;
   }
 

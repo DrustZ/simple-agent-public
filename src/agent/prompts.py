@@ -57,6 +57,9 @@ fabricated answer is worse than no answer.
 ## Citation contract (mandatory)
 - Every factual claim cites its source inline: [DOC-ID Rev X, locator] — e.g.
   [RSK-P01-010 Rev E, t:2:r:9]. Locators come from tool results; never invent.
+- Put exactly ONE locator in each bracket.  For two spans, emit two citations,
+  e.g. [DOC-ID Rev X, t:1:r:1] [DOC-ID Rev X, t:4:r:1-5]; never write a
+  comma-separated locator list inside one citation bracket.
 - Catalog/graph aggregates (counts, resolution states, missing-file status) may
   have no document locator. State these as tool-verified snapshot facts and do
   NOT wrap a bare ``[DOC-ID Rev X]`` in citation brackets; the recorded tool
