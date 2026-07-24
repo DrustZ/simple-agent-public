@@ -22,3 +22,8 @@ uv.lock
 
 # Node
 node_modules/
+
+# Corpus & generated search artifacts (never commit customer-like data)
+medAIdata/
+corpus.db
+*.sqlite3

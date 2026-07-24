@@ -12,6 +12,7 @@ dependencies = [
     "python-dotenv",
     "fastapi",
     "uvicorn[standard]",
+    "python-docx>=1.2,<2",
 ]
 
 [project.scripts]
@@ -26,6 +27,9 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["evals"]
+markers = [
+    "llm: makes real LLM calls; skipped unless RUN_LLM_EVALS=1",
+]
 
 [build-system]
 requires = ["hatchling"]

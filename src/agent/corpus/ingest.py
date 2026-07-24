@@ -1,0 +1,317 @@
+"""DOCX -> three-layer corpus artifacts (converted_md/).
+
+Per document dir (DOCID@REV/):
+  document.md           lossy markdown projection (frontmatter, padding stripped)
+  manifest.json         per-file record
+  tables/table-NNN.jsonl canonical rows: (table,row,col) coords + gridSpan/vMerge
+
+Global: manifest.json (catalog + 4-state lifecycle resolution), refs.jsonl
+(reference edges), stats.json (ALL forensic numbers -- generated, never
+hand-maintained). Deterministic and idempotent; raw DOCX never modified.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+from docx import Document
+from docx.table import Table
+from docx.text.paragraph import Paragraph
+
+from agent.corpus.naming import parse_filename, sw_key
+from agent.corpus.refs import extract_ids, is_requirement_id
+
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+LOG_LINE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\s+(INFO|DEBUG|WARN|WARNING|ERROR)\b")
+
+
+# ---------------------------------------------------------------- extraction
+
+def _cell_text(tc) -> str:
+    return " ".join(t.text for t in tc.iter(W + "t") if t.text).strip()
+
+
+def _cell_meta(tc) -> tuple[int, str | None]:
+    """(gridSpan, vMerge) from tcPr. vMerge: 'restart' | 'continue' | None."""
+    tcpr = tc.find(W + "tcPr")
+    span, vmerge = 1, None
+    if tcpr is not None:
+        gs = tcpr.find(W + "gridSpan")
+        if gs is not None:
+            span = int(gs.get(W + "val", "1"))
+        vm = tcpr.find(W + "vMerge")
+        if vm is not None:
+            vmerge = vm.get(W + "val", "continue")
+    return span, vmerge
+
+
+def _extract_table(tbl: Table) -> tuple[list[dict], int]:
+    """Canonical rows with coordinates + merge context. Fully-empty rows dropped
+    (Excel flattening pads sheets to exactly 1000 rows) but counted."""
+    rows, total = [], 0
+    # oxml iteration: python-docx has no public per-cell merge API
+    for ri, tr in enumerate(tbl._tbl.iterchildren(W + "tr")):
+        total += 1
+        cells = []
+        for ci, tc in enumerate(tr.iterchildren(W + "tc")):
+            text = _cell_text(tc)
+            span, vmerge = _cell_meta(tc)
+            cell = {"c": ci, "text": text}
+            if span > 1:
+                cell["gridSpan"] = span
+            if vmerge:
+                cell["vMerge"] = vmerge
+            cells.append(cell)
+        if any(c["text"] for c in cells):
+            rows.append({"r": ri, "cells": cells})
+    return rows, total
+
+
+def _md_table(rows: list[dict]) -> list[str]:
+    out = []
+    for i, row in enumerate(rows):
+        line = "| " + " | ".join(
+            c["text"].replace("|", "\\|").replace("\n", " ") for c in row["cells"]) + " |"
+        out.append(line)
+        if i == 0:
+            out.append("|" + "---|" * len(row["cells"]))
+    out.append("")
+    return out
+
+
+def _heading_level(p: Paragraph) -> int:
+    try:
+        name = p.style.name or ""
+    except Exception:
+        return 0
+    m = re.match(r"Heading (\d)", name)
+    return int(m.group(1)) if m else 0
+
+
+def convert_file(path: Path, meta: dict, dst: Path) -> dict:
+    """Convert one DOCX; returns its manifest record (with '_refs' side channel)."""
+    doc = Document(str(path))
+    dirname = f"{meta['doc_id']}@{meta['revision']}" + (".1" if meta["duplicate"] else "")
+    outdir = dst / dirname
+    (outdir / "tables").mkdir(parents=True, exist_ok=True)
+
+    md: list[str] = []
+    section = ""
+    tables_meta = []
+    ti = 0
+    word_count = 0
+    log_buf: list[str] = []
+    all_text: list[str] = []
+
+    def flush_logs():
+        nonlocal log_buf
+        if log_buf:
+            md.extend(["```text  <!-- device-log noise: excluded from search index -->"]
+                      + log_buf + ["```", ""])
+            log_buf = []
+
+    for item in doc.iter_inner_content():  # public API (python-docx>=1.2)
+        if isinstance(item, Paragraph):
+            text = item.text.strip()
+            if not text:
+                continue
+            if LOG_LINE_RE.match(text):
+                log_buf.append(text)
+                continue
+            flush_logs()
+            lvl = _heading_level(item)
+            if lvl:
+                section = text
+                md.append("#" * min(lvl + 1, 6) + " " + text)
+            else:
+                md.append(text)
+            md.append("")
+            word_count += len(text.split())
+            all_text.append(text)
+        elif isinstance(item, Table):
+            flush_logs()
+            ti += 1
+            rows, total = _extract_table(item)
+            tpath = outdir / "tables" / f"table-{ti:03d}.jsonl"
+            with tpath.open("w") as f:
+                for row in rows:
+                    rec = {"t": ti, "section": section, **row}
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            tables_meta.append({"t": ti, "section": section,
+                                "rows_total": total, "rows_kept": len(rows)})
+            md.extend(_md_table(rows))
+            for row in rows:
+                for c in row["cells"]:
+                    if c["text"]:
+                        word_count += len(c["text"].split())
+                        all_text.append(c["text"])
+    flush_logs()
+
+    links = []
+    for rel in doc.part.rels.values():
+        if rel.reltype.endswith("/hyperlink") and rel.is_external:
+            links.append(rel.target_ref)
+
+    empty = word_count == 0
+    manifest = {
+        **{k: meta[k] for k in ("doc_id", "doc_type", "proj", "revision", "title",
+                                 "file_status", "signed", "sw_version")},
+        "duplicate_of": f"{meta['doc_id']}@{meta['revision']}" if meta["duplicate"] else None,
+        "empty": empty,
+        "searchable": not empty,
+        "flattened_workbook": any(t["section"].startswith("Sheet:") for t in tables_meta),
+        "word_count": word_count,
+        "tables": tables_meta,
+        "rows_total": sum(t["rows_total"] for t in tables_meta),
+        "rows_kept": sum(t["rows_kept"] for t in tables_meta),
+        "links": sorted(set(links)),
+        "link_count": len(links),
+        "source_path": f"../{path.name}",
+        "source_hash": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()[:16],
+        "dir": dirname,
+        "conversion_warnings": [] if not empty else ["empty document body"],
+    }
+
+    fm = "\n".join(
+        f"{k}: {json.dumps(manifest[k], ensure_ascii=False)}"
+        for k in ("doc_id", "doc_type", "revision", "title", "file_status", "signed",
+                  "sw_version", "empty", "searchable", "source_path")
+    )
+    body = "\n".join(md) if md else "*(empty document body — searchable: false)*"
+    (outdir / "document.md").write_text(f"---\n{fm}\n---\n\n{body}\n")
+    (outdir / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False))
+    if not any((outdir / "tables").glob("*.jsonl")):
+        shutil.rmtree(outdir / "tables", ignore_errors=True)
+
+    # reference edges (overlapping-safe), excluding self
+    counts: dict[str, int] = defaultdict(int)
+    for text in all_text:
+        for rid in extract_ids(text):
+            if rid != meta["doc_id"]:
+                counts[rid] += 1
+    manifest["_refs"] = counts
+    return manifest
+
+
+# ---------------------------------------------------------------- lifecycle
+
+def resolve_lifecycle(files: list[dict]) -> dict:
+    """4-state revision resolution -- never silently manufactures a 'latest'.
+
+    States: all_obsolete | preferred_with_evidence | ambiguous.
+    (File-level 'obsolete'/'not_marked_obsolete' lives on each file record.)
+    """
+    active = [f for f in files
+              if f["file_status"] == "not_marked_obsolete" and not f["duplicate_of"]]
+    all_revs = sorted({f["revision"] for f in files})
+    if not active:
+        return {"state": "all_obsolete", "preferred_rev": None,
+                "basis": "every revision on file is marked Obsolete",
+                "candidates": all_revs}
+    if len(active) == 1:
+        f = active[0]
+        return {"state": "preferred_with_evidence", "preferred_rev": f["revision"],
+                "basis": "single non-obsolete revision", "candidates": [f["revision"]]}
+    if all(f["sw_version"] for f in active):
+        best = max(active, key=lambda f: sw_key(f["sw_version"]))
+        order = ", ".join(f"{f['revision']}={f['sw_version']}" for f in active)
+        return {"state": "preferred_with_evidence", "preferred_rev": best["revision"],
+                "basis": f"sw_version ordering ({order}); rev-letter order not trusted",
+                "candidates": sorted(f["revision"] for f in active)}
+    cands = sorted((f["revision"] for f in active), reverse=True)
+    return {"state": "ambiguous", "preferred_rev": None,
+            "basis": "multiple non-obsolete revisions; rev-letter ordering is an UNVERIFIED "
+                     "candidate ranking (corroborate via revision-history dates / ECRs)",
+            "candidates": cands}
+
+
+# ---------------------------------------------------------------- pipeline
+
+def convert_all(src: Path, dst: Path, verbose: bool = True) -> dict:
+    """Full conversion pipeline. Returns stats dict (also written to stats.json)."""
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True)
+
+    unparsed, manifests = [], []
+    for path in sorted(src.glob("*.docx")):
+        if path.name.startswith("~$"):
+            continue
+        meta = parse_filename(path.name)
+        if meta is None:
+            unparsed.append(path.name)
+            continue
+        manifests.append(convert_file(path, meta, dst))
+        if verbose:
+            sys.stdout.write(".")
+            sys.stdout.flush()
+    if verbose:
+        print()
+
+    by_id: dict[str, list[dict]] = defaultdict(list)
+    for m in manifests:
+        by_id[m["doc_id"]].append(m)
+    rollups = {did: {"files": sorted({f["revision"] for f in fs}),
+                     "resolution": resolve_lifecycle(fs)}
+               for did, fs in sorted(by_id.items())}
+
+    known_ids = set(by_id)
+    edges, dangling_ids, cited_ids = [], set(), set()
+    for m in manifests:
+        for rid, n in m.pop("_refs").items():
+            resolved = rid in known_ids
+            cited_ids.add(rid)
+            if not resolved and not is_requirement_id(rid):
+                dangling_ids.add(rid)
+            edges.append({"from": m["dir"], "from_doc": m["doc_id"],
+                          "from_rev": m["revision"], "to_id": rid, "n": n,
+                          "resolved": resolved})
+    with (dst / "refs.jsonl").open("w") as f:
+        for e in edges:
+            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+
+    docs_json = json.dumps(manifests, sort_keys=True)
+    corpus_version = "mfst-" + hashlib.sha256(docs_json.encode()).hexdigest()[:10]
+    (dst / "manifest.json").write_text(json.dumps(
+        {"corpus_version": corpus_version, "total_files": len(manifests),
+         "documents": manifests, "doc_ids": rollups}, indent=1, ensure_ascii=False))
+
+    per_type: dict[str, dict] = {}
+    for t in sorted({m["doc_type"] for m in manifests}):
+        fs = [m for m in manifests if m["doc_type"] == t]
+        ids = {m["doc_id"] for m in fs}
+        ne_ids = {m["doc_id"] for m in fs if not m["empty"]}
+        pref = {d for d in ids if rollups[d]["resolution"]["state"] != "all_obsolete"} & ne_ids
+        per_type[t] = {"physical_files": len(fs),
+                       "non_empty_revisions": len([m for m in fs if not m["empty"]]),
+                       "logical_ids": len(ids),
+                       "non_empty_logical_ids": len(ne_ids),
+                       "preferred_ids": len(pref)}
+    doc_id_like = {i for i in cited_ids if not is_requirement_id(i)}
+    stats = {
+        "corpus_version": corpus_version,
+        "total_files": len(manifests),
+        "unparsed": unparsed,
+        "per_type": per_type,
+        "empty_files": sorted(m["dir"] for m in manifests if m["empty"]),
+        "obsolete_files": len([m for m in manifests if m["file_status"] == "obsolete"]),
+        "all_obsolete_ids": sorted(d for d, r in rollups.items()
+                                   if r["resolution"]["state"] == "all_obsolete"),
+        "ambiguous_ids": sorted(d for d, r in rollups.items()
+                                if r["resolution"]["state"] == "ambiguous"),
+        "duplicates": sorted(m["dir"] for m in manifests if m["duplicate_of"]),
+        "cited_doc_ids": len(doc_id_like),
+        "dangling_doc_ids": len(dangling_ids),
+        "files_with_links": len([m for m in manifests if m["link_count"]]),
+        "external_links_total": sum(m["link_count"] for m in manifests),
+        "rows_total": sum(m["rows_total"] for m in manifests),
+        "rows_kept": sum(m["rows_kept"] for m in manifests),
+    }
+    (dst / "stats.json").write_text(json.dumps(stats, indent=1, ensure_ascii=False))
+    return stats

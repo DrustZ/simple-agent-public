@@ -6,6 +6,9 @@ from agent.core import make_agent
 load_dotenv()
 
 
+pytestmark = pytest.mark.llm
+
+
 @pytest.fixture
 def agent():
     return make_agent()
