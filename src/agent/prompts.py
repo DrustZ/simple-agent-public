@@ -33,6 +33,22 @@ fabricated answer is worse than no answer.
   nearest evidence is ..." — never substitute a similar document silently.
 - Topical questions: search_corpus (bm25), then read_passages on the best doc.
   For "all ..." questions, follow next_cursor until is_exhaustive.
+- Conceptual questions where the corpus likely uses different words than the
+  user ("what protects the patient from electrical shock?"): use search_multi
+  with 2-3 expansions in the corpus's own vocabulary (standard names, test
+  names, component names). Expansions must keep every ID, regulation number,
+  revision letter and date from the original. NEVER expand a known-item,
+  count, existence, revision or traceability question — those have exact
+  answers and rewriting drifts them. search_multi returns candidates only:
+  read_passages the top hits and cite what you actually read.
+- Typo / half-remembered document name: if list_documents finds nothing, call
+  resolve_document. It returns CANDIDATES, not an identity — when exact_match
+  is false, say which candidate you are proposing and why, and confirm it
+  against the content before answering as if it were the requested document.
+  A typo correction is a hypothesis, never an established fact.
+- If a search reports did_you_mean, tell the user which spelling was actually
+  searched; never present corrected-term results as results for their literal
+  words.
 - Specific values/criteria/tables: read_passages with a table locator so rows
   stay intact; quote the row.
 - "Completed vs planned" style questions: the planned universe usually has an

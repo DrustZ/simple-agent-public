@@ -1,13 +1,10 @@
 import { createContext, useContext, useMemo } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { AbsentIdsContext, DocLinkContext } from '../lib/docLinks'
 
-/**
- * Provides the handler citation markers / doc links call when clicked:
- *   ({ docId, rev, locator }) => void
- * Without a provider the markers still render; clicks log a warning.
- */
-export const DocLinkContext = createContext(null)
+// Re-exported for existing importers; the contexts live in lib/docLinks.
+export { DocLinkContext }
 
 /** Per-message citation index (Map key -> entry), provided by AnswerMarkdown. */
 const CiteIndexContext = createContext(null)
@@ -136,9 +133,16 @@ function CiteRef({ inner }) {
 /** Bare doc-ID hyperlink in prose — opens the whole-document view. */
 function DocRef({ inner }) {
   const open = useOpenDoc()
+  const absentIds = useContext(AbsentIdsContext)
   const spec = parseCitation(inner) || { docId: inner.trim(), rev: null, locator: null }
+  const absent = !!absentIds?.has(spec.docId)
   return (
-    <button type="button" className="doc-link" title="Open document" onClick={() => open(spec)}>
+    <button
+      type="button"
+      className={'doc-link' + (absent ? ' doc-link-absent' : '')}
+      title={absent ? 'Cited in the corpus but no file exists' : 'Open document'}
+      onClick={() => open(spec)}
+    >
       {inner}
     </button>
   )

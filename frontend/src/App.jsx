@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Sidebar from './components/Sidebar'
 import ActivityPanel from './components/ActivityPanel'
-import AnswerMarkdown, { DocLinkContext } from './components/AnswerMarkdown'
+import AnswerMarkdown from './components/AnswerMarkdown'
+import { AbsentIdsContext, DocLinkContext } from './lib/docLinks'
 import DocViewer from './components/DocViewer'
 import { API_URL } from './lib/api'
 import {
@@ -51,6 +52,7 @@ export default function App() {
   const [input, setInput] = useState('')
   const [stats, setStats] = useState(null) // null = loading, false = offline, object = ok
   const [viewer, setViewer] = useState(null) // { docId, rev, locator } | null
+  const [absentIds, setAbsentIds] = useState(() => new Set()) // resolved lazily
   const [ui, setUi] = useState(loadUi)
   const [pendingDelete, setPendingDelete] = useState(null) // { session, timer }
 
@@ -146,6 +148,9 @@ export default function App() {
                     streaming: true,
                     stopped: false,
                     error: null,
+                    reasoning: '',
+                    reasoningClosed: false,
+                    streamedText: '',
                     panelOpen: null, // auto: open while streaming, collapse on final
                   },
                 ],
@@ -165,9 +170,24 @@ export default function App() {
           case 'status':
             updateTurn(sessionId, assistantId, t => ({ ...t, status: ev.state }))
             break
+          case 'reasoning':
+            updateTurn(sessionId, assistantId, t => ({
+              ...t,
+              // A delta after tool activity begins a fresh burst.
+              reasoning: (t.reasoningClosed ? '' : t.reasoning || '') + (ev.delta || ''),
+              reasoningClosed: false,
+            }))
+            break
+          case 'token':
+            updateTurn(sessionId, assistantId, t => ({
+              ...t,
+              streamedText: (t.streamedText || '') + (ev.delta || ''),
+            }))
+            break
           case 'tool_call':
             updateTurn(sessionId, assistantId, t => ({
               ...t,
+              reasoningClosed: true,
               tools: [
                 ...t.tools,
                 {
@@ -199,13 +219,14 @@ export default function App() {
                   content: ev.content ?? null,
                   truncated: !!ev.truncated,
                 }
-              return { ...t, tools }
+              return { ...t, tools, reasoningClosed: true }
             })
             break
           case 'final':
             updateTurn(sessionId, assistantId, t => ({
               ...t,
               content: ev.content,
+              streamedText: '',
               streaming: false,
               status: null,
               tools: t.tools.map(x => (x.done ? x : { ...x, done: true, preview: x.preview ?? '' })),
@@ -387,6 +408,9 @@ export default function App() {
   }, [newChat, setUiKey])
 
   const openDoc = useCallback(spec => setViewer(spec), [])
+  const markAbsent = useCallback(docId => {
+    setAbsentIds(prev => (prev.has(docId) ? prev : new Set(prev).add(docId)))
+  }, [])
   const closeViewer = useCallback(() => setViewer(null), [])
 
   const handleKeyDown = e => {
@@ -405,6 +429,7 @@ export default function App() {
 
   return (
     <DocLinkContext.Provider value={openDoc}>
+      <AbsentIdsContext.Provider value={absentIds}>
       <div className="app">
         <Sidebar
           stats={stats}
@@ -472,11 +497,18 @@ export default function App() {
                           }))
                         }
                       />
-                      {t.content && (
+                      {t.content ? (
                         <div className="bubble bubble-assistant">
                           <AnswerMarkdown>{t.content}</AnswerMarkdown>
                         </div>
-                      )}
+                      ) : t.streamedText ? (
+                        <div className="bubble bubble-assistant">
+                          <div className="streaming-text">
+                            {t.streamedText}
+                            <span className="stream-caret" aria-hidden="true" />
+                          </div>
+                        </div>
+                      ) : null}
                       {t.error && (
                         <div className="bubble bubble-error" role="alert">
                           <strong>Error</strong> {t.error}
@@ -526,9 +558,11 @@ export default function App() {
             key={`${viewer.docId}|${viewer.rev || ''}|${viewer.locator || ''}`}
             spec={viewer}
             onClose={closeViewer}
+            onResolved={markAbsent}
           />
         )}
       </div>
+      </AbsentIdsContext.Provider>
     </DocLinkContext.Provider>
   )
 }

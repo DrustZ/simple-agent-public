@@ -95,10 +95,14 @@ class CorpusStore:
             return False
         try:
             con = sqlite3.connect(self.db_path)
-            v = con.execute("SELECT value FROM meta WHERE key='corpus_version'"
-                            ).fetchone()
+            rows = dict(con.execute(
+                "SELECT key, value FROM meta WHERE key IN "
+                "('corpus_version','schema_version')").fetchall())
             con.close()
-            return bool(v) and v[0] == self.corpus_version
+            # both must match: the corpus can be unchanged while the index
+            # schema has moved on
+            return (rows.get("corpus_version") == self.corpus_version
+                    and rows.get("schema_version") == se.SCHEMA_VERSION)
         except sqlite3.Error:
             return False
 
@@ -140,6 +144,16 @@ class CorpusStore:
         for t, aliases in TYPE_ALIASES.items():
             if any(q == a or q in a or a in q for a in aliases):
                 return t
+        # typo tolerance on the alias itself ("bil of materals" -> BOM); the
+        # exact/substring passes above stay authoritative
+        best_t, best_score = None, 0.0
+        for t, aliases in TYPE_ALIASES.items():
+            score = max(difflib.SequenceMatcher(None, q, a).ratio()
+                        for a in aliases)
+            if score > best_score:
+                best_t, best_score = t, score
+        if best_score >= 0.78:
+            return best_t
         return doc_type.upper()  # pass through; may match nothing
 
     @staticmethod
@@ -281,6 +295,27 @@ class CorpusStore:
                         "if none fit, the document is not in this corpus snapshot",
                 "corpus_version": self.corpus_version}
 
+    # --------------------------------------------------- typo correction
+    def _known_term(self, token: str) -> bool:
+        return self.db.execute("SELECT 1 FROM chunks_vocab WHERE term=? LIMIT 1",
+                               (token.lower(),)).fetchone() is not None
+
+    def suggest_terms(self, token: str, limit: int = 3) -> list[str]:
+        """Near terms that ACTUALLY OCCUR in the index — a correction is only
+        offered when the corpus contains the corrected word, so we never invent
+        vocabulary. Candidate set is bounded by first-letter + length."""
+        t = token.lower()
+        if len(t) < 4 or self._known_term(t):
+            return []
+        rows = self.db.execute(
+            "SELECT term FROM chunks_vocab WHERE term >= ? AND term < ? "
+            "AND length(term) BETWEEN ? AND ?",
+            (t[0], t[0] + "￿", max(3, len(t) - 2), len(t) + 2)).fetchall()
+        scored = [(difflib.SequenceMatcher(None, t, r[0]).ratio(), r[0])
+                  for r in rows]
+        return [term for score, term in sorted(scored, reverse=True)[:limit]
+                if score >= 0.82]
+
     # ------------------------------------------------------------- search
     def search(self, query: str, mode: str = "bm25", doc_type: str | None = None,
                include_obsolete: bool = False, cursor: str | None = None,
@@ -321,15 +356,33 @@ class CorpusStore:
             extra = [] if not t else [t]
             return self.db.execute(sql_frag, [*args, *extra]).fetchone()[0]
 
-        match_kind, hidden = "fts_terms", 0
+        match_kind, hidden, corrections = "fts_terms", 0, {}
         try:
             match = se.fts_match_expr(query, mode)
             match_kind = "fts_phrase" if mode == "exact" else "fts_terms"
             total, rows = run(match)
             if total == 0 and mode == "bm25":
-                match = se.fts_match_expr_or(query)
-                match_kind = "fts_terms_or"
-                total, rows = run(match)
+                or_match = se.fts_match_expr_or(query)
+                if or_match:
+                    match, match_kind = or_match, "fts_terms_or"
+                    total, rows = run(match)
+            if total == 0 and mode == "bm25":
+                # typo correction — ONLY against terms that occur in the index,
+                # and always disclosed so the caller knows what was searched
+                fixed = []
+                for tokraw in se._TOKEN_RE.findall(query):
+                    alts = self.suggest_terms(tokraw)
+                    if alts:
+                        corrections[tokraw] = alts[0]
+                        fixed.append(alts[0])
+                    else:
+                        fixed.append(tokraw)
+                if corrections:
+                    match = " OR ".join(f'"{x}"' for x in fixed)
+                    match_kind = "fts_typo_corrected"
+                    total, rows = run(match)
+                    if total == 0:
+                        corrections = {}
             hidden = hidden_obsolete(
                 "SELECT count(*) FROM chunks JOIN chunk_store cs ON "
                 "cs.id=chunks.rowid WHERE chunks MATCH ? AND "
@@ -377,7 +430,122 @@ class CorpusStore:
             out["note"] += (f"; {hidden} hit(s) in OBSOLETE revisions were "
                             "filtered out — retry include_obsolete=true to see "
                             "them (filtered is not the same as absent)")
+        if corrections:
+            out["did_you_mean"] = corrections
+            out["note"] += ("; no hits for the literal terms — searched "
+                            + ", ".join(f"{k!r}->{v!r}" for k, v in
+                                        corrections.items())
+                            + " instead (corrections are index terms, and are "
+                              "disclosed rather than applied silently)")
         return out
+
+    # ------------------------------------------- multi-query (RRF) search
+    #
+    # Reciprocal-rank fusion over the original query plus caller-supplied
+    # rewrites. Deliberate division of labour: the MODEL widens vocabulary,
+    # this CODE owns scope, drift guards, fusion, and evidence. Only for
+    # TOPICAL passage search — known-item, counts, revisions and traceability
+    # stay on the catalog/graph, where an exact answer exists.
+    RRF_K = 60
+    ORIGINAL_WEIGHT = 1.0
+    EXPANSION_WEIGHT = 0.6
+    MAX_EXPANSIONS = 3
+
+    @staticmethod
+    def _protected_tokens(text: str) -> set[str]:
+        """Tokens a rewrite may not silently drop: doc/requirement IDs, any
+        digit-bearing token (regulation numbers, revisions, dates, versions)."""
+        out = {rid.upper() for rid, _ in extract_ids(text)}
+        out |= {tok.lower() for tok in se._TOKEN_RE.findall(text)
+                if any(ch.isdigit() for ch in tok)}
+        return out
+
+    def multi_search(self, query: str, expansions: list[str] | None = None,
+                     doc_type: str | None = None, include_obsolete: bool = False,
+                     limit: int = 10) -> dict:
+        expansions = [e.strip() for e in (expansions or []) if e and e.strip()]
+        rejected = []
+        protected = self._protected_tokens(query)
+        kept: list[str] = []
+        for e in expansions[:self.MAX_EXPANSIONS + 2]:
+            if len(kept) >= self.MAX_EXPANSIONS:
+                rejected.append({"query": e, "reason":
+                                 f"over the {self.MAX_EXPANSIONS}-expansion cap"})
+                continue
+            missing = protected - self._protected_tokens(e)
+            if missing:
+                # query drift: a rewrite that drops an ID or a number is no
+                # longer a rewrite OF THIS QUESTION
+                rejected.append({"query": e, "reason":
+                                 "drops required identifier(s)/number(s): "
+                                 + ", ".join(sorted(missing))})
+                continue
+            kept.append(e)
+
+        runs = [(query, self.ORIGINAL_WEIGHT, "original")]
+        runs += [(e, self.EXPANSION_WEIGHT, "expansion") for e in kept]
+
+        fused: dict[tuple, dict] = {}
+        per_query = []
+        for q, weight, kind in runs:
+            res = self.search(q, mode="bm25", doc_type=doc_type,
+                              include_obsolete=include_obsolete,
+                              limit=max(limit, 10))
+            hits = res.get("items", [])
+            per_query.append({"query": q, "kind": kind, "hits": len(hits),
+                              "total": res.get("total", 0),
+                              "did_you_mean": res.get("did_you_mean")})
+            for rank, item in enumerate(hits):
+                key = (item["doc_id"], item["rev"], item["citation"]["locator"])
+                slot = fused.setdefault(key, {"item": item, "score": 0.0,
+                                              "matched_queries": []})
+                slot["score"] += weight / (self.RRF_K + rank + 1)
+                slot["matched_queries"].append(q)
+        ranked = sorted(fused.values(), key=lambda s: -s["score"])[:limit]
+        items = []
+        for slot in ranked:
+            it = dict(slot["item"])
+            it["fusion_score"] = round(slot["score"], 6)
+            it["matched_queries"] = slot["matched_queries"]
+            items.append(it)
+        return {"items": items, "total": len(fused),
+                "queries_used": per_query, "expansions_rejected": rejected,
+                "fusion": (f"weighted RRF (k={self.RRF_K}, original="
+                           f"{self.ORIGINAL_WEIGHT}, expansion="
+                           f"{self.EXPANSION_WEIGHT})"),
+                "is_exhaustive": len(items) >= len(fused),
+                "corpus_version": self.corpus_version,
+                "note": "candidate discovery only — read_passages the top hits "
+                        "and cite what you actually read; never count from these"}
+
+    # ----------------------------------------- candidate resolution (fuzzy)
+    def resolve_candidates(self, query: str, limit: int = 5) -> dict:
+        """Fuzzy known-item resolution that returns CANDIDATES, never an
+        identity. A typo correction is a hypothesis to confirm, not a fact."""
+        r = self.resolve(query)
+        if r.get("found"):
+            did = r["doc_id"]
+            res = r["resolution"]
+            return {"query": query, "exact_match": True, "doc_id": did,
+                    "resolution": res, "files": r["files"],
+                    "candidates": [{"doc_id": did, "score": 1.0,
+                                    "title": self._by_id[did][0]["title"]}],
+                    "note": "exact catalog match on the doc ID",
+                    "corpus_version": self.corpus_version}
+        cands = r.get("candidates", [])[:limit]
+        for c in cands:
+            res = self.rollups[c["doc_id"]]["resolution"]
+            c["resolution_state"] = res["state"]
+            c["preferred_rev"] = res["preferred_rev"]
+        top = cands[0]["score"] if cands else 0.0
+        return {"query": query, "exact_match": False, "candidates": cands,
+                "confident": bool(cands) and top >= 0.9
+                and (len(cands) < 2 or top - cands[1]["score"] >= 0.08),
+                "note": "CANDIDATES ONLY — no exact match. Confirm with the "
+                        "user (or corroborate via search_corpus) before "
+                        "treating any candidate as the requested document; if "
+                        "nothing fits, the document is not in this snapshot",
+                "corpus_version": self.corpus_version}
 
     def _window(self, dir_: str, locator: str, query: str) -> str:
         row = self.db.execute(

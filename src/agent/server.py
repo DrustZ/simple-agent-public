@@ -198,9 +198,15 @@ async def chat_stream(req: ChatRequest):
         try:
             # multi-mode: "updates" gives complete tool calls/results,
             # "messages" gives token-level text + summarized reasoning
-            async for mode, payload in agent.astream(
+            async for chunk in agent.astream(
                     {"messages": messages}, config={"recursion_limit": 80},
                     stream_mode=["updates", "messages"]):
+                # multi-mode yields (mode, payload); a single-mode stream (or a
+                # test double) yields the bare payload — accept both
+                if isinstance(chunk, tuple) and len(chunk) == 2:
+                    mode, payload = chunk
+                else:
+                    mode, payload = "updates", chunk
                 if mode == "messages":
                     tok = payload[0] if isinstance(payload, tuple) else payload
                     text_d, think_d = _deltas(tok)

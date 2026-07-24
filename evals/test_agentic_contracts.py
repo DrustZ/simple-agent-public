@@ -62,7 +62,8 @@ def test_compiled_agent_tool_surface_is_explicit():
     assert actual == {
         "write_todos", "ls", "read_file", "write_file", "edit_file", "glob",
         "grep", "execute", "task", "list_documents", "search_corpus",
-        "read_passages", "get_revision_history", "trace_references",
+        "search_multi", "read_passages", "resolve_document",
+        "get_revision_history", "trace_references",
     }
     # Search cases explicitly prohibit filesystem/code-execution tools even
     # though the general DeepAgents profile exposes them.

@@ -57,6 +57,37 @@ function prettyMaybeJson(text) {
   return text
 }
 
+/**
+ * Anthropic's SUMMARIZED reasoning (not a raw chain of thought). Shows the
+ * tail while streaming; click to expand the full burst.
+ */
+function ReasoningBlock({ text }) {
+  const [open, setOpen] = useState(false)
+  const bodyRef = useRef(null)
+  const lines = String(text).split('\n').filter(Boolean)
+  const tail = lines.slice(-2).join('\n')
+  useEffect(() => {
+    const el = bodyRef.current
+    if (el && !open) el.scrollTop = el.scrollHeight
+  }, [text, open])
+  return (
+    <div className="reasoning">
+      <button
+        type="button"
+        className="reasoning-head"
+        onClick={() => setOpen(v => !v)}
+        aria-expanded={open}
+      >
+        <Chevron open={open} />
+        <span>Reasoning (summary)</span>
+      </button>
+      <div className={'reasoning-body' + (open ? ' reasoning-body-open' : '')} ref={bodyRef}>
+        {open ? text : tail}
+      </div>
+    </div>
+  )
+}
+
 /** Live narration line: pulsing dot + the current phrase (single line, faded). */
 function NarrationLine({ turn }) {
   const phrase = useStablePhrase(narrate(turn))
@@ -187,7 +218,9 @@ export default function ActivityPanel({ turn, onTogglePanel, onToggleTool }) {
   const { tools, streaming, panelOpen } = turn
   const scrollRef = useRef(null)
   const stickRef = useRef(true)
-  // Collapsed header narrates live too, so a folded panel still tells the story.
+  // Kept warm while streaming so collapsing the panel surfaces the phrase
+  // immediately, but only RENDERED when collapsed — the expanded panel's
+  // narration line owns the status, and it must never appear in both.
   const headerPhrase = useStablePhrase(streaming ? narrate(turn) : '')
 
   // panelOpen is tri-state: null = auto (expanded while streaming, collapsed
@@ -226,7 +259,7 @@ export default function ActivityPanel({ turn, onTogglePanel, onToggleTool }) {
           </span>
         )}
         <span className="activity-header-label">
-          {streaming && headerPhrase ? (
+          {streaming && !expanded && headerPhrase ? (
             <span className="narration">{headerPhrase}</span>
           ) : (
             <>
@@ -252,6 +285,7 @@ export default function ActivityPanel({ turn, onTogglePanel, onToggleTool }) {
               </ol>
             )}
           </div>
+          {turn.reasoning ? <ReasoningBlock text={turn.reasoning} /> : null}
           {streaming && <NarrationLine turn={turn} />}
         </div>
       )}

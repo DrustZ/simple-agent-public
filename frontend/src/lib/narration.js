@@ -64,6 +64,7 @@ export function narrate(turn) {
     const first = toolPhrase(pending[0].name, pending[0].args).replace(/…$/, '')
     return `Doing ${pending.length} things · ${first}…`
   }
+  if (turn?.streamedText) return 'Writing the answer…'
   if (tools.length === 0) return 'Thinking…'
   return 'Writing the answer…'
 }

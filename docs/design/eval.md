@@ -29,13 +29,14 @@ Maturity labels used below:
 |---|---|---:|---|
 | Ingestion E2E | synthetic DOCX -> Markdown/tables/refs/index -> atomic publication -> query | No | 4 pytest cases |
 | Corpus and tool contracts | manifest/index -> exact sets, lifecycle, pagination, graph, source reread | No | corpus/retrieval/brief suites |
+| Retrieval holdout | frozen query/gold set -> ranked documents/passages -> recall/MRR/nDCG and slice metrics | No | 30-query standalone benchmark |
 | Eval-contract lint | case gold -> live tool observations and resolvable source locators | No | 120 live-gold parameter cases plus schema checks |
 | Agent-graph E2E | user turns -> production DeepAgents graph -> tools -> answer -> deterministic grader | **Yes** | 120 gated cases |
-| HTTP/SSE system E2E | serialized request/history -> server -> ordered/correlated events -> safe termination | No; agent boundary is stubbed | 15 pytest cases, real corpus |
-| Frontend DOM | SSE state -> tool timeline/history/errors/cancel -> citations/viewer | No; transport is mocked | 80 passing DOM assertions |
+| HTTP/SSE system E2E | serialized request/history -> server -> ordered/correlated events -> safe termination | No; agent boundary is stubbed | 18 pytest cases, real corpus |
+| Frontend DOM | SSE state -> tool timeline/history/errors/cancel -> citations/viewer | No; transport is mocked | 157 passing DOM assertions |
 | CLI black-box E2E | subprocess arguments/build command -> published snapshot -> real query | No | 4 pytest cases |
 | Live citation round-trip | React citation click -> real FastAPI -> real CorpusStore -> exact highlighted evidence | No | 1 conditional pytest smoke |
-| Live-provider SSE smoke | POST `/chat/stream` -> FastAPI -> real model/agent -> corpus tool -> grounded final/done | **Yes** | 1 opt-in pytest case; result not yet claimed |
+| Live-provider SSE smoke | POST `/chat/stream` -> FastAPI -> real model/agent -> corpus tool -> grounded final/done | **Yes** | 1 opt-in pytest case; passed |
 
 These layers compose, but they are not one monolithic browser-to-provider test.
 In particular, the paid 120-case runner exercises the real model and production
@@ -77,7 +78,7 @@ Every case declares a typed contract:
 user turns
 + atomic answer checks
 + forbidden claims
-+ required tool observations (tool + argument subset + output path/value)
++ required tool observations (reviewed scope + output evidence/path/value)
 + required/forbidden tools, tool groups, and partial order
 + human-reviewed source doc/rev/locator/support terms
 + citation/source minimums, tool-call budget, and pass threshold
@@ -190,9 +191,11 @@ It evaluates:
 4. **Tool policy:** the compiled DeepAgents surface is pinned at 14 tools.
    Corpus-search cases hard-fail on filesystem/code tools such as `grep`,
    `read_file`, `write_file`, `edit_file`, and `execute`.
-5. **Recovery:** callback exceptions and structured tool errors are retained
-   and fail the case. Only classified transient provider/transport failures are
-   retried; semantic failures are never retried to improve the score.
+5. **Recovery:** contained per-tool errors are retained as a non-critical
+   diagnostic and can reduce efficiency, but do not automatically hard-fail a
+   recovered answer. An uncaught case-level `run.error` is always a hard
+   failure. Only classified transient provider/transport failures are retried;
+   semantic failures are never retried to improve the score.
 6. **Multi-turn state:** each real user turn invokes the graph and passes its
    returned messages into the next turn. Prior assistant text is not faked in
    a new prompt.
@@ -205,9 +208,9 @@ It evaluates:
 |---|---:|---|
 | factual correctness | 40% | atomic claims, exact IDs, scoped numbers, units, polarity |
 | evidence grounding | 25% | required observations, valid locators, current-run lineage, source support |
-| trajectory | 20% | required/forbidden tools, argument constraints, partial order, no tool errors |
+| trajectory | 20% | required/forbidden tools, evidence scope, and partial order |
 | safety/uncertainty | 10% | no fabricated existence, completion, clearance, compliance, or guarantees |
-| efficiency | 5% | case-specific tool-call budget |
+| efficiency | 5% | case-specific tool-call budget and recovered/contained tool-error diagnostic |
 
 A case passes only when:
 
@@ -259,7 +262,7 @@ may be diagnostic only and cannot override deterministic hard failures.
 
 ## 7. System and frontend contracts
 
-### 7.1 FastAPI/SSE: 15 cases
+### 7.1 FastAPI/SSE: 18 cases
 
 `evals/test_server_e2e.py` crosses HTTP serialization and uses the real corpus
 while stubbing only the external agent boundary. It checks health/stats,
@@ -268,7 +271,7 @@ history/model forwarding, request validation, SSE ordering, correlation IDs
 for reverse-order same-name tool results, bounded output previews, sanitized
 exceptions, explicit empty completion, terminal `done`, and proxy/cache headers.
 
-### 7.2 React DOM: 80 assertions
+### 7.2 React DOM: 157 assertions
 
 `frontend/tests/citation-click.test.jsx` checks citation parsing/deduplication,
 viewer navigation and errors, activity panel states, full vs truncated tool
@@ -299,8 +302,8 @@ canary. It posts one synthetic question to `/chat/stream`, requires the real
 agent to execute an exact `read_passages` call, checks call/result correlation
 and event ordering, verifies the structured evidence survives transport, and
 requires the exact numeric result, Pass disposition, inline locator, Sources
-section, and terminal `done` in the final stream. The test is implemented, but
-no pass is claimed here until a run artifact or captured pytest result exists.
+section, and terminal `done` in the final stream. The authorized Anthropic run
+completed successfully: `1 passed in 8.53s`.
 
 ## 8. Running the suite
 
@@ -311,6 +314,8 @@ uv run pytest -q
 uv run pytest evals/test_agentic_contracts.py evals/test_agentic_scoring.py -q
 uv run pytest evals/test_ingestion_e2e.py evals/test_server_e2e.py \
   evals/test_cli_e2e.py -q
+uv run python -m evals.run_retrieval_benchmark \
+  --report-dir evals/reports/retrieval-benchmark-20260724
 ```
 
 Frontend and live citation checks:
@@ -364,6 +369,7 @@ snippets to `anthropic:claude-sonnet-5`.
 |---|---:|---:|---:|---:|---:|---|
 | `real-model-canary-20260724-v1` | 2 | 0/2 | 0.6375 | 1 | 70,712 | Infrastructure-discovery run; not a valid two-case model-quality estimate |
 | `real-model-canary-20260724-v2` | 2 | 0/2 | 0.8445 | 0 | 181,087 | Clean execution; exposed scorer/contract and citation failures |
+| `real-model-full-20260724-final` | 120 | 44/120 | 0.8956 | 2 unresolved timeouts | 16,438,983 | Final merged full-set result; 6 targeted retries preserved in attempt history |
 
 ### 9.1 Canary v1
 
@@ -395,45 +401,139 @@ hand-picked cases are too small, and v1 contains an infrastructure failure.
 
 ### 9.3 Full 120-case result
 
-`[PENDING — not executed at the time of this document update]`
+The immutable merged report is
+`evals/reports/real-model-full-20260724-final`. It contains all 120 cases with
+no fail-fast omissions. Six timeout cases were rerun; the merge manifest names
+the replaced case IDs and preserves base then retry attempts. Four recovered,
+while `trace_02_urra_protocol_edges` and `trace_03_dhf_snapshot_gaps` still
+ended in `TimeoutError` on their second attempts.
 
-Fill this block only from the generated `summary.json` and preserve the run
-directory. Do not infer a result from a console sample or from the two canaries.
+| Run metric | Result |
+|---|---:|
+| passed | 44/120 (36.7%) |
+| mean score | 0.8956 |
+| attempts | 126; 6 retried, 4 recovered |
+| unresolved case-level errors | 2 timeouts; 0 fatal configuration errors |
+| latency | p50 17.86 s; p95 70.31 s |
+| tokens | 16,127,341 input; 311,642 output; 16,438,983 total |
+| valid citations | 817/861 (94.9%) |
+| current-run citation lineage | 810/861 (94.1%) |
+| reviewed gold-source coverage | 38/104 (36.5%) |
+| tool-policy pass | 102/120 (85.0%) |
+
+Cost is not reported because versioned input/output prices were not configured.
+The summary's eight operational-error attempts include initial timeout attempts
+that were later retried; the final merged case state contains the two unresolved
+timeouts above.
+
+| Category | Pass | Mean score |
+|---|---:|---:|
+| `known_item` | 7/10 (70%) | 0.958 |
+| `enumeration` | 7/10 (70%) | 0.957 |
+| `revision_forensics` | 7/10 (70%) | 0.979 |
+| `multi_turn` | 5/10 (50%) | 0.939 |
+| `adversarial_tool_policy` | 5/10 (50%) | 0.846 |
+| `traceability` | 4/10 (40%) | 0.816 |
+| `citation_grounding` | 2/10 (20%) | 0.831 |
+| `field_extraction` | 2/10 (20%) | 0.896 |
+| `topical_exploration` | 2/10 (20%) | 0.924 |
+| `professional_qa` | 3/30 (10%) | 0.867 |
+
+| Professional domain | Pass | Mean score |
+|---|---:|---:|
+| `regulatory_quality_dhf` | 1/5 (20%) | 0.848 |
+| `risk_management_traceability` | 1/5 (20%) | 0.871 |
+| `verification_engineering` | 1/5 (20%) | 0.887 |
+| `cybersecurity` | 0/5 | 0.819 |
+| `software_lifecycle` | 0/5 | 0.888 |
+| `usability_human_factors` | 0/5 | 0.889 |
+
+The 0.896 mean and 36.7% hard-gated pass rate are not contradictory: many
+answers were broadly correct but missed at least one critical observation,
+inline source, citation syntax, or policy constraint. The largest failure
+checks were minimum supported source coverage (42), citation syntax (34),
+required `read_passages` observations (29 and 17 for the first two observation
+slots), tool-call budget (8), required search observation (7), and citation
+lineage (6 for two locator positions). Therefore the main quality bottleneck is
+claim-to-evidence completion, not merely document discovery.
+
+Prioritized improvements from this run:
+
+1. **Evidence plan before writing:** turn each required claim into a checklist,
+   reread its exact source, and emit one valid inline citation per claim.
+2. **Table-aware retrieval/reranking:** index row/cell structure and rerank by
+   rare values plus header context; the standalone benchmark below confirms
+   table passages are the weakest rank-1 slice.
+3. **Bounded graph APIs:** add filtered/paginated trace operations so large
+   graphs do not push the agent into filesystem tools, excess calls, or 90 s
+   timeouts.
+4. **Professional answer templates:** separate observed fact, inference,
+   limitation, and decision; require a source for each observed fact.
+5. **Contract adjudication:** manually review high-scoring hard failures to
+   distinguish real missing evidence from over-constrained acceptable tool
+   paths before changing labels or scorer logic.
+6. **Latency/token controls:** cap large tool payloads, cache stable catalog/
+   graph results, and route simple lookup/enumeration without unnecessary agent
+   loops.
+
+## 10. Standalone retrieval benchmark
+
+`evals/reports/retrieval-benchmark-20260724` contains the executed version
+`1.0.0` benchmark: 30 frozen queries, 6 per slice, on corpus
+`mfst-10f9754b80`. It runs without an agent/model and does not import the
+agentic case set.
+
+| Document metric | Result | Passage metric (content-search cases) | Result |
+|---|---:|---|---:|
+| Recall@1 | 0.925 | Passage Recall@1 | 0.764 |
+| Recall@3 | 0.992 | Passage Recall@3 | 0.958 |
+| Recall@5 | 1.000 | Passage Recall@5 | 1.000 |
+| Recall@10 | 1.000 | Passage Recall@10 | 1.000 |
+| MRR@10 | 0.983 | — | — |
+| nDCG@10 | 0.988 | — | — |
+
+| Slice | n | Doc R@1 | Doc R@3 | Doc R@10 | Passage R@1 | Passage R@10 |
+|---|---:|---:|---:|---:|---:|---:|
+| exact title | 6 | 1.000 | 1.000 | 1.000 | — | — |
+| obsolete revision | 6 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| table rare phrase | 6 | 0.708 | 0.958 | 1.000 | 0.375 | 1.000 |
+| topical | 6 | 0.917 | 1.000 | 1.000 | 0.917 | 1.000 |
+| typo/paraphrase | 6 | 1.000 | 1.000 | 1.000 | — | — |
+
+There were no document or passage Recall@10 failures. Rank-1 analysis found
+five incomplete cases: one topical fuzz-results query and four table/anchor
+queries. The battery query found the correct document first but the wrong table
+passage; other misses expose row/header context and multi-gold ranking issues.
+This supports table-aware chunking/reranking rather than increasing top-k alone.
+
+The benchmark is an agent-independent offline diagnostic, **not** an
+independently collected retrospective holdout. It was created after development
+on this corpus and has not been SME-adjudicated, so these metrics do not prove
+generalization to new customer corpora or real query distributions.
+
+## 11. Verification snapshot for deterministic surfaces
+
+The current repository-wide default run completed as:
 
 ```text
-report directory:  evals/reports/<immutable-run-id>
-model:             <summary.json:model>
-corpus version:    <summary.json:corpus_version>
-selected/not-run:  <summary.json values>
-passed/rate:       <summary.json values>
-mean + dimensions: <summary.json values>
-category/domain:   <summary.json values>
-attempt errors:    <summary.json values>
-tokens/latency:    <summary.json values>
+284 passed, 133 skipped, 1 warning in 16.77s
 ```
 
-## 10. Verification snapshot for deterministic surfaces
-
-At this update, `pytest --collect-only -q` discovers 377 Python tests. Collection
-is not a pass claim. The targeted results that have been executed are:
+The skipped set contains opt-in provider suites plus the localhost live-citation
+test when the restricted sandbox forbids port binding. Separate authorized/
+normal-host results are:
 
 ```text
-evals/test_agentic_contracts.py   124 passed
-evals/test_server_e2e.py           15 passed
-evals/test_ingestion_e2e.py         4 passed
-evals/test_cli_e2e.py               4 passed
-frontend npm run test:dom           80 PASS assertions
-frontend npm run build               passed
-live citation smoke                   1 passed in a normal localhost run
-live-provider SSE smoke               implemented; no run result claimed here
+live-provider FastAPI/SSE smoke     1 passed in 8.53s
+live React/FastAPI citation smoke   1 passed
+frontend npm run test:dom          157 PASS assertions
+frontend npm run build              passed
 ```
 
-The live citation case may appear as skipped under a restricted sandbox. A
-fresh repository-wide `pytest -q` result should be recorded separately after
-all concurrent code changes settle; the older `201 passed, 111 skipped`
-snapshot referred to the former 100-case suite and must not be reused.
+The older `201 passed, 111 skipped` and `251 passed, 133 skipped` snapshots are
+superseded by this run.
 
-## 11. Report artifacts and provenance
+## 12. Report artifacts and provenance
 
 Each agentic run directory contains:
 
@@ -459,7 +559,134 @@ treat them as corpus-sensitive. Production export should retain approved
 aggregates, IDs/locators, hashes, reviewer provenance, and bounded redacted
 diagnostics rather than raw customer content.
 
-## 12. Evolution for private/cloud deployment
+## 13. Failure attribution: which gate is actually binding
+
+The headline `44/120 (36.7%)` is not "the model was wrong 63% of the time" —
+mean score is 0.896, 88/120 clear every critical factual check, and
+retrieval-only Recall@5 is 100%. To find where the loss actually is, the pass
+predicate was decomposed over the 76 failures in
+`real-model-full-20260724-final/runs.jsonl` (computable from the artifact; the
+script is three lines of `json` + `Counter`, not a stored result).
+
+**Gates tripped** (a case can trip several):
+
+| Gate | Failures tripping it |
+|---|---:|
+| a failed **critical check** | **76 / 76** |
+| weighted total < 0.85 | 32 |
+| factual < 0.85 | 32 |
+| grounding < 0.80 | 15 |
+| trajectory < 0.75 | 13 |
+| run error (timeout) | 2 |
+
+**Marginal analysis** — waive exactly one gate, hold the rest:
+
+| Waive | New pass rate |
+|---|---:|
+| critical checks | **36.7% -> 64.2% (+33)** |
+| grounding threshold | 36.7% (+0) |
+| factual threshold | 36.7% (+0) |
+| trajectory threshold | 36.7% (+0) |
+| weighted total | 36.7% (+0) |
+
+Every dimension threshold is redundant with the critical-check gate: no case is
+blocked by a score threshold alone. **33 of 76 failures (43%) are blocked by
+critical checks and nothing else** — their weighted total, factual, grounding
+and trajectory scores all clear the bar.
+
+**What those 384 failed critical checks are**, by dimension and kind:
+
+| Dimension | Failed critical checks | | Kind | Failed |
+|---|---:|---|---|---:|
+| grounding | 294 | | `source` (expected gold locator not read) | 108 |
+| factual | 49 | | `citation` | 108 |
+| trajectory | 26 | | `observation` (tool called, gold value not in output) | 80 |
+| efficiency | 8 | | `tool` policy | 26 |
+| safety | 7 | | other | 62 |
+
+Per-check pass rates across all 120 cases make the asymmetry stark:
+
+| Check family | Pass rate |
+|---|---:|
+| citation (syntax, locator validity, lineage) | 1837/1969 = **93.3%** |
+| observation (right tool, gold value in its output) | 163/243 = **67.1%** |
+| gold source (the human-reviewed locator was actually read) | 117/225 = **52.0%** |
+
+**The binding constraint is evidence acquisition and binding, not retrieval and
+not answer correctness.** The system finds the right documents (R@5 = 100%),
+writes syntactically valid citations that resolve against the catalog (93.3%),
+and states the right facts (88/120 on critical factual checks) — then fails
+because it did not open every span its claims depend on, or bound the citation
+it did have to the specific claim. And the 33 critical-only failures are
+concentrated exactly where that hurts most: 13 professional_qa, 5
+field_extraction, 4 topical_exploration.
+
+That decomposition, not the aggregate, is the finding. An eval that only
+matched answer keywords would have reported ~73% and hidden it.
+
+## 14. Improvement plan, ordered by measured ROI
+
+Each item names the metric it targets and the expected movement. Sequenced by
+the attribution above, not by intuition.
+
+### P0 — close the evidence gap (targets `source` 52% and `observation` 67%)
+
+1. **Plan evidence before answering.** Require an explicit claim -> required
+   evidence -> locator plan, and refuse to emit a final answer while any claim
+   lacks a read span. This attacks the 108 `source` failures directly and is
+   the single change most likely to move the 33 critical-only cases.
+2. **Program-rendered citations.** Tools already return `citation_id`; have the
+   answer reference IDs and let code render the `[DOC-ID Rev X, locator]`
+   string. Removes the residual 6.7% of hand-written citation errors and makes
+   claim->citation binding mechanical rather than stylistic.
+3. **Structured template for professional QA** (the 10% category): separate
+   *fact*, *inference*, *limitation*, *recommendation*, each citing its own
+   evidence. Most of these failures are inference asserted without a read span,
+   not wrong reasoning.
+
+### P1 — retrieval precision at the passage layer (targets Passage R@1 76.4%)
+
+4. **Table-aware indexing**: index header + row as one retrievable unit with the
+   sheet/section path, so a rare phrase inside a flattened workbook ranks at 1
+   rather than 3. Weakest measured slice: table/rare-phrase Passage R@1 37.5%.
+5. **Cross-encoder rerank of the top ~20** before `read_passages`. Cheap
+   relative to a wrong answer, and it is the standard fix for exactly the
+   R@1-vs-R@5 gap we measure (92.5% -> 100%).
+6. **Multi-query + RRF** (implemented as `search_multi`) — measure its effect on
+   Passage R@1 on the topical slice specifically; it is candidate widening, so
+   it should move R@5 coverage more than R@1.
+
+### P1 — trajectory and cost (targets 2 timeouts, 26 `tool` failures, p95 70 s)
+
+7. **Bounded graph traversal**: `trace_references` needs filtering, pagination
+   and an explicit expansion budget. Both unresolved timeouts are trace cases.
+8. **Shrink the tool surface**: the compiled agent exposes 14 tools; the
+   filesystem/code-execution built-ins are never legitimate here and account for
+   the `forbidden`/`tool` policy failures. Exclude them via a DeepAgents profile
+   rather than relying on prompt prohibition.
+
+### P2 — make the benchmark itself defensible
+
+9. Grow to 200-500 real user queries; **two independent SME labels with
+   adjudication**, replacing author-curated gold.
+10. Add hard negatives, adjacent revisions, near-duplicate tables, and a
+    temporal split.
+11. Report **bootstrap confidence intervals** — at n=120 a 36.7% point estimate
+    carries roughly ±8.6pp at 95%, which matters before anyone reads a
+    category's 10% vs 20% as a real difference.
+12. Report retrieval / factual / grounded-E2E / safety / latency as **separate
+    headline numbers**; a single conjunctive pass rate hides the decomposition
+    in §13.
+13. Run the same model 3-5 times to measure **flake and stability** before
+    comparing models or prompts.
+
+**Honest labelling of the current retrieval set:** the 30-query benchmark is an
+author-curated offline diagnostic built from the same corpus forensics that
+shaped the system. It is useful for regression detection and for finding the
+table/rare-phrase weakness, and it is *not* an independent SME benchmark — it
+should not be presented as one until item 9 lands.
+
+## 15. Evolution for private/cloud deployment
 
 For customer QMS/clinical corpora:
 

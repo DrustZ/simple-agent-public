@@ -72,6 +72,46 @@ def search_corpus(query: str, mode: str = "bm25", doc_type: str | None = None,
 
 
 @tool
+def resolve_document(query: str) -> str:
+    """Fuzzy known-item resolution for a misspelled or half-remembered document.
+
+    Returns CANDIDATES with similarity scores — never an assertion of identity.
+    Use when list_documents finds nothing and you suspect a typo or a partial
+    title ("bil of materals", "the durabilty protocol", "DHF-00B"). If
+    `exact_match` is false, confirm the candidate with the user or corroborate
+    it with search_corpus before treating it as the requested document; if
+    nothing fits, say the document is not in this corpus snapshot.
+    """
+    return _safe(get_store().resolve_candidates, query=query)
+
+
+@tool
+def search_multi(query: str, expansions: list[str] = None,
+                 doc_type: str | None = None,
+                 include_obsolete: bool = False) -> str:
+    """TOPICAL search over 2-4 phrasings of the SAME question, fused by
+    weighted reciprocal-rank fusion (original weighted above rewrites).
+
+    Use for conceptual questions where the corpus may use different vocabulary
+    than the user ("what protects the patient from electrical shock?" ->
+    expansions like "dielectric leakage test", "IEC 60601-1 electrical
+    safety"). Pass 2-3 expansions maximum.
+
+    Do NOT use for known-item lookup, counts, revisions, existence checks, or
+    traceability — those have exact answers via list_documents /
+    get_revision_history / trace_references, and rewriting drifts them.
+    Expansions MUST preserve every document ID, requirement ID, regulation
+    number, revision letter, and date from the original; ones that drop them
+    are rejected and reported in `expansions_rejected`.
+
+    Returns candidates only: read_passages the top hits and cite what you read.
+    """
+    return _safe(get_store().multi_search, query=query,
+                 expansions=expansions or [], doc_type=doc_type,
+                 include_obsolete=include_obsolete)
+
+
+@tool
 def read_passages(doc_id: str, rev: str | None = None, locator: str | None = None,
                   cursor: str | None = None) -> str:
     """Read document content with citations. Defaults to the preferred revision and
@@ -115,5 +155,5 @@ def trace_references(id: str, direction: str = "both") -> str:
     return _safe(get_store().trace, ref=id, direction=direction)
 
 
-CORE_TOOLS = [list_documents, search_corpus, read_passages,
-              get_revision_history, trace_references]
+CORE_TOOLS = [list_documents, search_corpus, search_multi, read_passages,
+              resolve_document, get_revision_history, trace_references]

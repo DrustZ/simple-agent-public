@@ -1419,6 +1419,22 @@ const container = dom.window.document.getElementById('root')
     statusText().includes('Querying the catalog for ECR documents…'),
     statusText()
   )
+  // The status must live in exactly one place at a time.
+  check(
+    'expanded: exactly one status phrase in the DOM',
+    container.querySelectorAll('.narration').length === 1,
+    `narration nodes=${container.querySelectorAll('.narration').length}`
+  )
+  check(
+    'expanded: header shows the static label + count, no phrase',
+    container.querySelector('.activity-header').textContent.includes('Agent activity') &&
+      !container.querySelector('.activity-header').textContent.includes('Querying the catalog'),
+    container.querySelector('.activity-header').textContent
+  )
+  check(
+    'expanded: header keeps the pulsing dot as the working indicator',
+    !!container.querySelector('.activity-header .live-dot')
+  )
 
   await act(async () => {
     push({
@@ -1450,6 +1466,19 @@ const container = dom.window.document.getElementById('root')
     container.querySelector('.activity-header').textContent.includes('Searching the corpus for "leakage"'),
     container.querySelector('.activity-header').textContent
   )
+  check(
+    'collapsed: still exactly one status phrase in the DOM',
+    container.querySelectorAll('.narration').length === 1,
+    `narration nodes=${container.querySelectorAll('.narration').length}`
+  )
+  check(
+    'collapsed: the inner narration line is not rendered',
+    !container.querySelector('.activity-status')
+  )
+  check(
+    'collapsed: header keeps the pulsing dot',
+    !!container.querySelector('.activity-header .live-dot')
+  )
 
   // Malformed result must not throw and must render no chip for that entry.
   await act(async () => {
@@ -1472,6 +1501,278 @@ const container = dom.window.document.getElementById('root')
     container.querySelector('.activity-header').textContent
   )
   check('narration line removed when not streaming', !container.querySelector('.activity-status'))
+  await act(async () => root.unmount())
+}
+
+// ---------------------------------------------------------------------------
+// Test 13: absence dossier — a referenced-but-missing ID is a finding, not an
+// error, and each "cited by" row jumps to the citing location.
+// ---------------------------------------------------------------------------
+{
+  const { default: DocViewer } = await import('../src/components/DocViewer.jsx')
+  const { DocLinkContext } = await import('../src/lib/docLinks.js')
+
+  const dossier = {
+    doc_id: 'ECR-007',
+    absent: true,
+    kind: 'referenced_but_missing',
+    title: null,
+    status: null,
+    total_mentions: 1023,
+    cited_by: [
+      { from_doc: 'BOM-079', rev: 'M', mentions: 341, evidence: { loc: 't:2:r:9', span: 'ECR-007 approved' } },
+      { from_doc: 'DMR-P01-004', rev: 'C', mentions: 12, evidence: null },
+    ],
+    cited_by_count: 3,
+    note: 'cited in the corpus but no file exists',
+    corpus_version: 'mfst-test',
+  }
+  globalThis.fetch = () => Promise.resolve({ ok: true, json: async () => dossier })
+
+  const opened = []
+  const root = createRoot(container)
+  await act(async () => {
+    root.render(
+      React.createElement(
+        DocLinkContext.Provider,
+        { value: s => opened.push(s) },
+        React.createElement(DocViewer, {
+          spec: { docId: 'ECR-007', rev: null, locator: null },
+          onClose: () => {},
+        })
+      )
+    )
+  })
+  await act(async () => {
+    await sleep(60)
+  })
+
+  const viewer = container.querySelector('.viewer')
+  check('absence: dossier renders instead of an error', !container.querySelector('.viewer-error'))
+  check('absence: amber not-in-snapshot chip (not red error style)', !!container.querySelector('.absent-chip'))
+  check('absence: no rev chip', !container.querySelector('.rev-chip'))
+  check('absence: no file paths shown', !container.querySelector('.viewer-path-row'))
+  check('absence: note rendered', viewer.textContent.includes('cited in the corpus but no file exists'))
+  check('absence: total mentions rendered', viewer.textContent.includes('1,023'))
+  const rows = [...container.querySelectorAll('.cited-row')]
+  check('absence: cited-by list rendered', rows.length === 2, `rows=${rows.length}`)
+  check(
+    'absence: partial list discloses the true count',
+    viewer.textContent.includes('Cited by (2 of 3)'),
+    viewer.textContent.slice(0, 400)
+  )
+  check(
+    'absence: evidence locator + span shown',
+    rows[0].textContent.includes('t:2:r:9') && rows[0].textContent.includes('ECR-007 approved')
+  )
+  await act(async () => click(rows[0]))
+  check(
+    'absence: clicking a citation opens that doc at the citing locator',
+    opened.length === 1 && opened[0].docId === 'BOM-079' && opened[0].rev === 'M' &&
+      opened[0].locator === 't:2:r:9',
+    JSON.stringify(opened)
+  )
+  await act(async () => root.unmount())
+
+  // kind: "unseen" — note only, nothing to list.
+  globalThis.fetch = () =>
+    Promise.resolve({
+      ok: true,
+      json: async () => ({
+        doc_id: 'ZZZ-999',
+        absent: true,
+        kind: 'unseen',
+        total_mentions: 0,
+        cited_by: [],
+        cited_by_count: 0,
+        note: 'this ID appears NOWHERE in the corpus — neither as a file nor as a reference',
+      }),
+    })
+  const root2 = createRoot(container)
+  await act(async () => {
+    root2.render(
+      React.createElement(DocViewer, {
+        spec: { docId: 'ZZZ-999', rev: null, locator: null },
+        onClose: () => {},
+      })
+    )
+  })
+  await act(async () => {
+    await sleep(60)
+  })
+  check('unseen: note rendered', container.textContent.includes('appears NOWHERE in the corpus'))
+  check('unseen: no cited-by list', container.querySelectorAll('.cited-row').length === 0)
+  check('unseen: still not an error panel', !container.querySelector('.viewer-error'))
+  await act(async () => root2.unmount())
+}
+
+// ---------------------------------------------------------------------------
+// Test 14: live reasoning + token streaming.
+// ---------------------------------------------------------------------------
+{
+  const enc = new TextEncoder()
+  let push, close
+  globalThis.fetch = url => {
+    url = String(url)
+    if (url.endsWith('/stats'))
+      return Promise.resolve({ ok: true, json: async () => ({ per_type: {} }) })
+    if (url.includes('/chat/stream'))
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        body: new ReadableStream({
+          start(c) {
+            push = e => c.enqueue(enc.encode(`data: ${JSON.stringify(e)}\n\n`))
+            close = () => c.close()
+          },
+        }),
+      })
+    if (url.includes('/doc/')) return Promise.reject(new TypeError('offline'))
+    return Promise.reject(new Error('unexpected ' + url))
+  }
+  dom.window.fetch = globalThis.fetch
+
+  const { default: App } = await import('../src/App.jsx')
+  prepStorage()
+  const root = createRoot(container)
+  await act(async () => root.render(React.createElement(App)))
+  await act(async () => {
+    await sleep(10)
+    click(container.querySelector('.example-btn'))
+    await sleep(20)
+  })
+
+  // Reasoning deltas accumulate into one burst.
+  await act(async () => {
+    push({ type: 'reasoning', delta: 'I should first ' })
+    push({ type: 'reasoning', delta: 'enumerate the ECR documents.' })
+    await sleep(40)
+  })
+  const reasoning = () => container.querySelector('.reasoning-body')?.textContent || ''
+  check(
+    'reasoning deltas accumulate',
+    reasoning().includes('I should first enumerate the ECR documents.'),
+    reasoning()
+  )
+  check(
+    'reasoning is labelled as a summary, not raw chain of thought',
+    container.querySelector('.reasoning-head')?.textContent.includes('Reasoning (summary)')
+  )
+
+  // A tool call closes the burst; the next delta starts a fresh one.
+  await act(async () => {
+    push({ type: 'tool_call', call_id: 'r1', name: 'list_documents', args: { doc_type: 'ECR' } })
+    push({ type: 'tool_result', call_id: 'r1', name: 'list_documents', content: JSON.stringify({ counts: { physical_files: 3, logical_ids: 3 } }) })
+    push({ type: 'reasoning', delta: 'Now I can count them.' })
+    await sleep(40)
+  })
+  check(
+    'a new burst after tool activity resets the accumulator',
+    reasoning().includes('Now I can count them.') && !reasoning().includes('I should first'),
+    reasoning()
+  )
+
+  // Token deltas stream into the bubble before `final`.
+  await act(async () => {
+    push({ type: 'token', delta: 'There are ' })
+    push({ type: 'token', delta: '3 ECRs' })
+    await sleep(40)
+  })
+  const streamed = container.querySelector('.streaming-text')
+  check('token deltas stream into the answer bubble', !!streamed && streamed.textContent.includes('There are 3 ECRs'), streamed?.textContent)
+  check('no markdown renderer yet while streaming tokens', !container.querySelector('.bubble-assistant .markdown'))
+  await act(async () => {
+    await sleep(400)
+  })
+  check(
+    'narration says Writing the answer while tokens stream',
+    (container.querySelector('.activity-status')?.textContent || '').includes('Writing the answer'),
+    container.querySelector('.activity-status')?.textContent
+  )
+
+  // `final` is authoritative: it replaces the accumulated token text.
+  await act(async () => {
+    push({
+      type: 'final',
+      content: 'There are **3** ECR documents [ECR-P01-021 Rev B, t:1:r:2].',
+    })
+    push({ type: 'done' })
+    close()
+    await sleep(60)
+  })
+  check('streamed placeholder replaced by final content', !container.querySelector('.streaming-text'))
+  check('final answer renders as markdown', !!container.querySelector('.bubble-assistant .markdown strong'))
+  check(
+    'citation chips are correct in the final state',
+    container.querySelector('.cite-ref')?.textContent === '[1]',
+    container.querySelector('.cite-ref')?.textContent
+  )
+  check(
+    'final content wins over token text',
+    container.querySelector('.bubble-assistant').textContent.includes('3 ECR documents') &&
+      !container.querySelector('.bubble-assistant').textContent.includes('There are 3 ECRsThere')
+  )
+  await act(async () => root.unmount())
+}
+
+
+// ---------------------------------------------------------------------------
+// Test 15: once an ID resolves as absent, its prose links render muted/dashed
+// (lazily learned — never pre-fetched).
+// ---------------------------------------------------------------------------
+{
+  let docCalls = 0
+  const enc = new TextEncoder()
+  globalThis.fetch = url => {
+    url = String(url)
+    if (url.endsWith('/stats'))
+      return Promise.resolve({ ok: true, json: async () => ({ per_type: {} }) })
+    if (url.includes('/chat/stream'))
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        body: new ReadableStream({
+          start(c) {
+            c.enqueue(enc.encode(`data: ${JSON.stringify({ type: 'final', content: 'See ECR-007 and ECR-577 for details.' })}\n\n`))
+            c.enqueue(enc.encode(`data: ${JSON.stringify({ type: 'done' })}\n\n`))
+            c.close()
+          },
+        }),
+      })
+    if (url.includes('/doc/ECR-007/markdown')) {
+      docCalls++
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({ doc_id: 'ECR-007', absent: true, kind: 'referenced_but_missing', total_mentions: 5, cited_by: [], note: 'cited in the corpus but no file exists' }),
+      })
+    }
+    return Promise.reject(new Error('unexpected ' + url))
+  }
+  dom.window.fetch = globalThis.fetch
+
+  const { default: App } = await import('../src/App.jsx')
+  prepStorage()
+  const root = createRoot(container)
+  await act(async () => root.render(React.createElement(App)))
+  await act(async () => {
+    await sleep(10)
+    click(container.querySelector('.example-btn'))
+    await sleep(40)
+  })
+  const links = () => [...container.querySelectorAll('.doc-link')]
+  check('both bare IDs linkified', links().length === 2, `links=${links().length}`)
+  check('no absent styling before any click (nothing pre-fetched)',
+    links().every(l => !l.classList.contains('doc-link-absent')) && docCalls === 0)
+
+  await act(async () => {
+    click(links().find(l => l.textContent.includes('ECR-007')))
+    await sleep(60)
+  })
+  check('absent link becomes muted/dashed after resolving',
+    links().find(l => l.textContent.includes('ECR-007'))?.classList.contains('doc-link-absent'))
+  check('the other ID is untouched',
+    !links().find(l => l.textContent.includes('ECR-577'))?.classList.contains('doc-link-absent'))
+  check('only the clicked ID was fetched', docCalls === 1, `docCalls=${docCalls}`)
   await act(async () => root.unmount())
 }
 

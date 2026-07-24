@@ -118,13 +118,35 @@ def test_markdown_endpoint_preserves_citation_anchor_and_snapshot(client):
     [
         ("/doc/VVPR-P01-156", {"rev": "B", "locator": "t:nope"},
          "invalid citation locator:"),
-        ("/doc/DOES-NOT-EXIST/markdown", {}, "DOES-NOT-EXIST"),
     ],
 )
 def test_document_endpoints_return_structured_errors(client, path, params, prefix):
     response = client.get(path, params=params)
     assert response.status_code == 200  # viewer-compatible application error
     assert response.json()["error"].startswith(prefix)
+
+
+@pytest.mark.parametrize(
+    ("doc_id", "kind", "min_mentions"),
+    [
+        ("ECR-007", "referenced_but_missing", 1),   # cited in bodies, no file
+        ("DOES-NOT-EXIST", "unseen", 0),            # never appears at all
+    ],
+)
+def test_absent_doc_ids_return_a_dossier_not_an_error(client, doc_id, kind,
+                                                      min_mentions):
+    """Clicking a referenced-but-missing ID must yield evidence, not a broken
+    link: absence is a reportable QMS finding, so it is served as content."""
+    data = client.get(f"/doc/{doc_id}/markdown").json()
+    assert "error" not in data
+    assert data["absent"] is True and data["kind"] == kind
+    assert data["total_mentions"] >= min_mentions
+    assert data["corpus_version"]
+    if kind == "referenced_but_missing":
+        assert data["cited_by"], "a cited-but-missing ID must name its citers"
+        assert data["cited_by"][0]["from_doc"]
+    else:
+        assert data["cited_by"] == []
 
 
 def test_nonstream_chat_passes_complete_history_and_model(monkeypatch, client):
@@ -205,7 +227,7 @@ def test_sse_orders_events_and_correlates_parallel_same_name_calls(monkeypatch, 
     assert (events[3]["call_id"], events[3]["content"]) == ("call-b", "beta result")
     assert (events[4]["call_id"], events[4]["content"]) == ("call-a", "alpha result")
     assert events[-2] == {"type": "final", "content": "final grounded answer"}
-    assert capture["stream_mode"] == "updates"
+    assert capture["stream_mode"] == ["updates", "messages"]
     assert capture["config"] == {"recursion_limit": 80}
 
 
@@ -270,3 +292,35 @@ def test_sse_response_disables_proxy_buffering_and_cache(monkeypatch, client):
     )
     assert response.headers["cache-control"] == "no-cache"
     assert response.headers["x-accel-buffering"] == "no"
+
+
+def test_sse_emits_reasoning_and_token_deltas(monkeypatch, client):
+    """Multi-mode streaming: summarized reasoning and answer tokens reach the
+    browser live, and `final` still carries the authoritative full answer."""
+    tok = lambda blocks: ("messages", (SimpleNamespace(content=blocks), {}))
+    chunks = [
+        tok([{"type": "thinking", "thinking": "Checking the ECR catalog"}]),
+        ("updates", {"model": {"messages": [
+            _ai(tool_calls=[{"name": "list_documents", "id": "c1",
+                             "args": {"doc_type": "ECR"}}])]}}),
+        ("updates", {"tools": {"messages": _tool("list_documents", "c1", "{}")}}),
+        tok([{"type": "text", "text": "There are "}]),
+        tok([{"type": "text", "text": "3 ECRs."}]),
+        ("updates", {"model": {"messages": [
+            _ai(content=[{"type": "text", "text": "There are 3 ECRs."}])]}}),
+    ]
+    monkeypatch.setattr(server, "_agent",
+                        lambda model: _StreamAgent(chunks=chunks))
+    events = _events(client.post(
+        "/chat/stream",
+        json={"messages": [{"role": "user", "content": "how many ECRs?"}]},
+    ))
+    kinds = [e["type"] for e in events]
+    assert "reasoning" in kinds and "token" in kinds
+    reasoning = "".join(e["delta"] for e in events if e["type"] == "reasoning")
+    assert reasoning == "Checking the ECR catalog"
+    streamed = "".join(e["delta"] for e in events if e["type"] == "token")
+    final = next(e for e in events if e["type"] == "final")
+    assert streamed == final["content"] == "There are 3 ECRs."
+    # tool events still flow through the updates channel
+    assert kinds.count("tool_call") == 1 and kinds.count("tool_result") == 1

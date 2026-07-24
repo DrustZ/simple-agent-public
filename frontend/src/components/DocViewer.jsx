@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { API_URL } from '../lib/api'
+import { DocLinkContext } from '../lib/docLinks'
 
 const MIN_WIDTH = 320
 const DEFAULT_WIDTH = 420
@@ -132,6 +133,64 @@ const MD_COMPONENTS = {
 }
 
 /**
+ * Absence dossier: the ID is cited in the corpus but has no file (or appears
+ * nowhere at all). This is a finding, not a failure — every "cited by" row
+ * jumps to the exact location that cites the missing document.
+ */
+function AbsenceDossier({ data, onOpen }) {
+  const cited = Array.isArray(data.cited_by) ? data.cited_by : []
+  return (
+    <div className="absence">
+      <p className="absence-note">{data.note || 'Not present in this corpus snapshot.'}</p>
+      {typeof data.total_mentions === 'number' && (
+        <div className="absence-stats">
+          <span className="absence-stat-num">{data.total_mentions.toLocaleString()}</span>
+          <span>{data.total_mentions === 1 ? 'mention' : 'mentions'} across the corpus</span>
+        </div>
+      )}
+      {cited.length > 0 && (
+        <>
+          <div className="viewer-section-title">
+            Cited by
+            {typeof data.cited_by_count === 'number' && data.cited_by_count > cited.length
+              ? ` (${cited.length} of ${data.cited_by_count})`
+              : ''}
+          </div>
+          <div className="cited-list">
+            {cited.map((c, i) => {
+              const loc = c.evidence?.loc || null
+              return (
+                <button
+                  key={`${c.from_doc}-${i}`}
+                  type="button"
+                  className="cited-row"
+                  title={`Open ${c.from_doc}${loc ? ` at ${loc}` : ''}`}
+                  onClick={() => onOpen({ docId: c.from_doc, rev: c.rev || null, locator: loc })}
+                >
+                  <span className="cited-head">
+                    <code className="cited-doc">{c.from_doc}</code>
+                    {c.rev && <span className="cited-rev">Rev {c.rev}</span>}
+                    {typeof c.mentions === 'number' && (
+                      <span className="cited-count">{c.mentions}&times;</span>
+                    )}
+                  </span>
+                  {c.evidence && (
+                    <span className="cited-evidence">
+                      {loc && <code className="cited-loc">{loc}</code>}
+                      {c.evidence.span && <span className="cited-span">{c.evidence.span}</span>}
+                    </span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+/**
  * Whole-document viewer: renders converted_md/<dir>/document.md as markdown
  * and scrolls/highlights the cited location via the backend-provided anchor.
  * Giant docs come back windowed ({windowed, window:{table,start,end,total}})
@@ -140,7 +199,8 @@ const MD_COMPONENTS = {
  * spec: { docId, rev, locator } — rev/locator optional.
  * Keyed by the parent on docId|rev|locator so state resets per navigation.
  */
-export default function DocViewer({ spec, onClose }) {
+export default function DocViewer({ spec, onClose, onResolved }) {
+  const openDoc = useContext(DocLinkContext) || (() => {})
   const [state, setState] = useState({ loading: true, data: null, error: null })
   const [windowStart, setWindowStart] = useState(null) // null = server default window
   const [width, setWidth] = useState(loadWidth)
@@ -169,7 +229,9 @@ export default function DocViewer({ spec, onClose }) {
         return json
       })
       .then(json => {
-        if (!cancelled) setState({ loading: false, data: json, error: null })
+        if (cancelled) return
+        setState({ loading: false, data: json, error: null })
+        if (json?.absent === true) onResolved?.(json.doc_id || spec.docId, true)
       })
       .catch(e => {
         if (!cancelled) setState({ loading: false, data: null, error: e.message })
@@ -256,8 +318,9 @@ export default function DocViewer({ spec, onClose }) {
     setWindowStart(start)
   }
 
+  const absent = data?.absent === true
   const docId = data?.doc_id || spec.docId
-  const rev = data?.rev || spec.rev
+  const rev = absent ? null : data?.rev || spec.rev
   const obsolete = /obsolete/i.test(data?.status || '')
   const warnings = Array.isArray(data?.warnings) ? data.warnings : []
   const metaLine = data ? formatMetaLine(data) : ''
@@ -283,7 +346,8 @@ export default function DocViewer({ spec, onClose }) {
           {rev && (
             <span className={'rev-chip' + (obsolete ? ' rev-chip-obsolete' : '')}>Rev {rev}</span>
           )}
-          {spec.locator && <code className="viewer-locator">{spec.locator}</code>}
+          {absent && <span className="absent-chip">Not in this corpus snapshot</span>}
+          {!absent && spec.locator && <code className="viewer-locator">{spec.locator}</code>}
           <button
             type="button"
             className="viewer-close"
@@ -358,7 +422,9 @@ export default function DocViewer({ spec, onClose }) {
           </div>
         )}
 
-        {!loading && !error && data && data.error == null && (
+        {!loading && !error && absent && <AbsenceDossier data={data} onOpen={openDoc} />}
+
+        {!loading && !error && data && data.error == null && !absent && (
           <>
             {markdown ? (
               <div className="viewer-markdown">

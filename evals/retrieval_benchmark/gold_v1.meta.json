@@ -1,0 +1,17 @@
+{
+  "benchmark_id": "medai-retrieval-holdout",
+  "version": "1.0.0",
+  "created_on": "2026-07-24",
+  "corpus_version": "mfst-10f9754b80",
+  "case_count": 30,
+  "slices": {
+    "exact_title": 6,
+    "typo_paraphrase": 6,
+    "topical": 6,
+    "table_rare_phrase": 6,
+    "obsolete_revision": 6
+  },
+  "label_provenance": "Author-curated from the synthetic MedAI QMS corpus; every gold label was manually tied to a doc_id, file revision, locator, and support regex, then live-linted against the frozen corpus snapshot.",
+  "holdout_policy": "This file is evaluation-only and separate from agentic cases. Freeze it before future retrieval tuning and create a new version for label changes.",
+  "independence_limit": "This is a newly created offline holdout, not an independently collected or SME-adjudicated benchmark, and it does not establish retrospective generalization for implementations already developed on this corpus."
+}

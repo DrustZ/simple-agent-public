@@ -206,8 +206,8 @@ def test_tool_surface_pinned():
     """Pin exactly which corpus tools the agent exposes (no LLM call)."""
     from agent.tools import CORE_TOOLS
     assert {t.name for t in CORE_TOOLS} == {
-        "list_documents", "search_corpus", "read_passages",
-        "get_revision_history", "trace_references"}
+        "list_documents", "search_corpus", "search_multi", "read_passages",
+        "resolve_document", "get_revision_history", "trace_references"}
 
 
 # --------------------------------------- regressions from adversarial review

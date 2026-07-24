@@ -46,7 +46,14 @@ CREATE VIRTUAL TABLE chunks USING fts5(
     content='chunk_store', content_rowid='id',
     tokenize="unicode61 tokenchars '-_.'"
 );
+-- term vocabulary of the index: the only trustworthy source for typo
+-- correction, since a suggestion must be a term that actually occurs
+CREATE VIRTUAL TABLE chunks_vocab USING fts5vocab(chunks, 'row');
 """
+
+# Bump when SCHEMA changes so existing corpus.db files rebuild even though the
+# corpus itself (and therefore corpus_version) is unchanged.
+SCHEMA_VERSION = "2"
 
 NOISE_FENCE = "```text  <!-- device-log noise"
 SECTION_CHUNK_CHARS = 1800
@@ -101,6 +108,7 @@ def build_index(db_path: Path, converted: Path, manifest: dict) -> None:
     con.executescript(SCHEMA)
     con.execute("INSERT INTO meta VALUES('corpus_version', ?)",
                 (manifest["corpus_version"],))
+    con.execute("INSERT INTO meta VALUES('schema_version', ?)", (SCHEMA_VERSION,))
 
     docs = manifest["documents"]
     con.executemany(
@@ -192,6 +200,14 @@ def fts_match_expr(query: str, mode: str) -> str:
     return " ".join(f'"{t}"' for t in tokens) if tokens else '""'
 
 
-def fts_match_expr_or(query: str) -> str:
-    tokens = _TOKEN_RE.findall(query)
-    return " OR ".join(f'"{t}"' for t in tokens) if tokens else '""'
+# Tokens shorter than this are dropped from the OR fallback: matching any
+# document containing "t" or "s" turns a nonsense query into 1000+ confident-
+# looking hits. An AND query keeps every token (the caller meant them all).
+MIN_OR_TOKEN_LEN = 3
+
+
+def fts_match_expr_or(query: str) -> str | None:
+    """OR-of-terms fallback, or None when the query has no substantive token."""
+    tokens = [t for t in _TOKEN_RE.findall(query)
+              if len(t) >= MIN_OR_TOKEN_LEN or any(c.isdigit() for c in t)]
+    return " OR ".join(f'"{t}"' for t in tokens) if tokens else None
