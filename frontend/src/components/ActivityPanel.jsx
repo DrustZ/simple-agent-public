@@ -1,4 +1,31 @@
 import { useEffect, useRef, useState } from 'react'
+import { narrate, resultSummary } from '../lib/narration'
+
+const MIN_PHRASE_MS = 350
+
+/**
+ * Hold a phrase on screen for a minimum time so fast event bursts don't flash.
+ * The first phrase shows immediately; later changes queue behind the floor.
+ */
+function useStablePhrase(next, minMs = MIN_PHRASE_MS) {
+  const [shown, setShown] = useState(next)
+  const changedAt = useRef(Date.now())
+  useEffect(() => {
+    if (next === shown) return undefined
+    const wait = minMs - (Date.now() - changedAt.current)
+    if (wait <= 0) {
+      changedAt.current = Date.now()
+      setShown(next)
+      return undefined
+    }
+    const t = setTimeout(() => {
+      changedAt.current = Date.now()
+      setShown(next)
+    }, wait)
+    return () => clearTimeout(t)
+  }, [next, shown, minMs])
+  return shown
+}
 
 function formatArgs(args) {
   if (!args || typeof args !== 'object') return ''
@@ -30,10 +57,17 @@ function prettyMaybeJson(text) {
   return text
 }
 
-function statusText(turn) {
-  if (turn.status === 'writing') return 'Writing answer…'
-  if (turn.tools.some(t => !t.done)) return 'Searching corpus…'
-  return 'Thinking…'
+/** Live narration line: pulsing dot + the current phrase (single line, faded). */
+function NarrationLine({ turn }) {
+  const phrase = useStablePhrase(narrate(turn))
+  return (
+    <div className="activity-status">
+      <span className="live-dot" aria-hidden="true" />
+      <span className="narration" title={phrase}>
+        {phrase}
+      </span>
+    </div>
+  )
 }
 
 function ToolIcon() {
@@ -107,6 +141,7 @@ function IOBlock({ label, text, truncated = false }) {
 
 function ToolEntry({ tool, onToggle }) {
   const output = tool.content ?? tool.preview // backwards-compat: preview-only events
+  const summary = tool.done ? resultSummary(tool.name, output) : null
   return (
     <li className="tool-entry">
       <span className={'tool-node' + (tool.done ? ' tool-node-done' : '')}>
@@ -117,6 +152,11 @@ function ToolEntry({ tool, onToggle }) {
           <code className="tool-sig">
             <span className="tool-name">{tool.name}</span>({formatArgs(tool.args)})
           </code>
+          {summary && (
+            <span className={'tool-summary' + (summary.error ? ' tool-summary-error' : '')}>
+              {summary.text}
+            </span>
+          )}
           {!tool.done ? (
             <span className="spinner" aria-label="running" />
           ) : (
@@ -147,6 +187,8 @@ export default function ActivityPanel({ turn, onTogglePanel, onToggleTool }) {
   const { tools, streaming, panelOpen } = turn
   const scrollRef = useRef(null)
   const stickRef = useRef(true)
+  // Collapsed header narrates live too, so a folded panel still tells the story.
+  const headerPhrase = useStablePhrase(streaming ? narrate(turn) : '')
 
   // panelOpen is tri-state: null = auto (expanded while streaming, collapsed
   // once the answer lands); true/false = explicit user choice, which sticks.
@@ -184,12 +226,18 @@ export default function ActivityPanel({ turn, onTogglePanel, onToggleTool }) {
           </span>
         )}
         <span className="activity-header-label">
-          Agent activity
-          {n > 0 && (
-            <span className="activity-count">
-              {' '}
-              — {n} tool call{n === 1 ? '' : 's'}
-            </span>
+          {streaming && headerPhrase ? (
+            <span className="narration">{headerPhrase}</span>
+          ) : (
+            <>
+              Agent activity
+              {n > 0 && (
+                <span className="activity-count">
+                  {' '}
+                  — {n} tool call{n === 1 ? '' : 's'}
+                </span>
+              )}
+            </>
           )}
         </span>
       </button>
@@ -204,7 +252,7 @@ export default function ActivityPanel({ turn, onTogglePanel, onToggleTool }) {
               </ol>
             )}
           </div>
-          {streaming && <div className="activity-status">{statusText(turn)}</div>}
+          {streaming && <NarrationLine turn={turn} />}
         </div>
       )}
     </div>

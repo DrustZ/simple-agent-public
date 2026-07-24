@@ -349,6 +349,51 @@ def test_edge_provenance_samples(store):
     assert any(e.get("evidence") for e in out)
 
 
+def test_incoming_trace_edges_emit_resolvable_lineage_citations(store):
+    incoming = store.trace("3P-P01-33")["incoming"]
+    anchored = [
+        edge["evidence"]["citation"]
+        for edge in incoming
+        if edge.get("evidence") and edge["evidence"].get("citation")
+    ]
+    assert anchored
+    assert any(
+        citation["doc_id"] == "DHF-008"
+        and citation["rev"] == "D"
+        and citation["locator"] == "t:2:r:144"
+        for citation in anchored
+    )
+    assert all(store.resolve_citation(citation)["valid"] for citation in anchored)
+
+
+def test_unanchored_trace_samples_do_not_manufacture_citations(store):
+    outgoing = store.trace("3P-P01-33")["outgoing"]
+    unanchored = [
+        edge["evidence"]
+        for edge in outgoing
+        if edge.get("evidence") and edge["evidence"].get("loc") == "s:"
+    ]
+    assert unanchored
+    assert all("citation" not in evidence for evidence in unanchored)
+
+
+def test_outgoing_trace_edges_emit_only_resolvable_lineage_citations(store):
+    outgoing = store.trace("ECR-593")["outgoing"]
+    anchored = [
+        edge["evidence"]["citation"]
+        for edge in outgoing
+        if edge.get("evidence") and edge["evidence"].get("citation")
+    ]
+    assert anchored
+    assert any(
+        citation["doc_id"] == "ECR-593"
+        and citation["rev"] == "A"
+        and citation["locator"].startswith("t:")
+        for citation in anchored
+    )
+    assert all(store.resolve_citation(citation)["valid"] for citation in anchored)
+
+
 def test_trace_three_state_targets(store):
     """A fabricated ID must be 'unseen', never a fake dangling reference."""
     assert store.trace("TOTALLYFAKE-999")["target"]["kind"] == "unseen"

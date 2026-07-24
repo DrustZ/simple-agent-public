@@ -865,8 +865,15 @@ class CorpusStore:
                 "SELECT to_id, sum(n) AS n, max(resolved) AS resolved, "
                 "max(samples) AS samples FROM refs "
                 "WHERE from_doc=? GROUP BY to_id ORDER BY n DESC", (rid,)).fetchall()
-            out["outgoing"] = [self._edge(r["to_id"], r["n"], r["resolved"],
-                                          r["samples"]) for r in rows]
+            out["outgoing"] = []
+            for row in rows:
+                edge = self._edge(
+                    row["to_id"], row["n"], row["resolved"], row["samples"]
+                )
+                edge["evidence"] = self._sample_with_any_revision(
+                    edge.get("evidence"), rid
+                )
+                out["outgoing"].append(edge)
             out["outgoing_dangling"] = sorted(
                 r["to_id"] for r in rows
                 if not r["resolved"] and not is_requirement_id(r["to_id"]))
@@ -875,11 +882,78 @@ class CorpusStore:
                 "SELECT from_doc, from_rev, sum(n) AS n, max(samples) AS samples "
                 "FROM refs WHERE to_id=? "
                 "GROUP BY from_doc, from_rev ORDER BY n DESC", (rid,)).fetchall()
-            out["incoming"] = [{"from_doc": r["from_doc"], "rev": r["from_rev"],
-                                "mentions": r["n"],
-                                "evidence": self._first_sample(r["samples"])}
-                               for r in rows]
+            out["incoming"] = [
+                {
+                    "from_doc": row["from_doc"],
+                    "rev": row["from_rev"],
+                    "mentions": row["n"],
+                    "evidence": self._sample_with_citation(
+                        self._first_sample(row["samples"]),
+                        row["from_doc"],
+                        row["from_rev"],
+                    ),
+                }
+                for row in rows
+            ]
         return out
+
+    def _sample_with_citation(
+        self, sample: dict | None, doc_id: str, rev: str
+    ) -> dict | None:
+        """Attach a standard, resolvable citation to graph-edge evidence.
+
+        Trace results previously exposed only ``{loc, span}``.  A model could
+        legitimately turn that row into an inline citation, but callback-based
+        lineage tracking could not prove it had observed the source.  Emit the
+        same structured citation contract as search/read, but only when the
+        sampled locator actually resolves in the cited revision.  Legacy
+        unanchored ``s:`` samples remain evidence text without a fake citation.
+        """
+        if not sample:
+            return sample
+        evidence = dict(sample)
+        locator = str(evidence.get("loc", ""))
+        span = str(evidence.get("span", ""))
+        document = next(
+            (
+                file
+                for file in self._by_id.get(doc_id, [])
+                if str(file.get("revision", "")).upper() == str(rev).upper()
+            ),
+            None,
+        )
+        if document and locator and span and self.span_at(doc_id, rev, locator):
+            evidence["citation"] = self._cite(document, locator, span)
+        return evidence
+
+    def _sample_with_any_revision(
+        self, sample: dict | None, doc_id: str
+    ) -> dict | None:
+        """Resolve grouped outgoing-edge evidence to the revision it came from."""
+        if not sample:
+            return sample
+        evidence = dict(sample)
+        locator = str(evidence.get("loc", ""))
+        span = str(evidence.get("span", ""))
+        if not locator or not span:
+            return evidence
+        # Prefer usable revisions, but prove the sample against source text
+        # before attaching lineage.  Grouped graph edges may span revisions.
+        files = sorted(
+            self._by_id.get(doc_id, []),
+            key=lambda file: (
+                file.get("file_status") == "obsolete",
+                file.get("empty", False),
+                str(file.get("revision", "")),
+            ),
+        )
+        probe = span[:80]
+        for document in files:
+            canonical = self.span_at(doc_id, document["revision"], locator)
+            if canonical and (canonical.startswith(probe) or probe in canonical):
+                evidence["citation"] = self._cite(document, locator, span)
+                break
+        return evidence
 
     @staticmethod
     def _first_sample(samples_json: str | None) -> dict | None:

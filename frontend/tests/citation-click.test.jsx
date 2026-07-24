@@ -1269,5 +1269,211 @@ const container = dom.window.document.getElementById('root')
   await act(async () => root2.unmount())
 }
 
+// ---------------------------------------------------------------------------
+// Test 12: live narration derived from the tool trace + result summary chips.
+// ---------------------------------------------------------------------------
+{
+  const { toolPhrase, narrate, resultSummary } = await import('../src/lib/narration.js')
+
+  // --- pure phrase mapping ---
+  const phrases = [
+    [['list_documents', { doc_type: 'ECR' }], 'Querying the catalog for ECR documents…'],
+    [['list_documents', { title_query: 'risk' }], 'Querying the catalog matching "risk"…'],
+    [['list_documents', {}], 'Listing the corpus catalog…'],
+    [['search_corpus', { query: 'leakage' }], 'Searching the corpus for "leakage"…'],
+    [
+      ['search_corpus', { query: 'K241567', mode: 'exact', doc_type: '3P' }],
+      'Searching the corpus for "K241567" in 3P (exact match)…',
+    ],
+    [['read_passages', { doc_id: 'RSK-P01-010' }], 'Reading RSK-P01-010…'],
+    [
+      ['read_passages', { doc_id: 'RSK-P01-010', rev: 'E', locator: 't:2' }],
+      'Reading RSK-P01-010 §t:2 Rev E…',
+    ],
+    [
+      ['get_revision_history', { doc_id: 'RSK-P01-013' }],
+      'Tracing the revision history of RSK-P01-013…',
+    ],
+    [['trace_references', { id: 'RSK-P01-010' }], 'Following references from RSK-P01-010…'],
+    [['trace_references', { id: 'ECR-*' }], 'Taking a census of ECR references…'],
+    [['write_todos', {}], 'Planning the approach…'],
+    [['task', {}], 'Delegating a sub-task…'],
+    [['mystery_tool', {}], 'Running mystery_tool…'],
+  ]
+  let phraseOk = true
+  for (const [[name, args], want] of phrases) {
+    const got = toolPhrase(name, args)
+    if (got !== want) {
+      phraseOk = false
+      console.log(`   phrase mismatch ${name}: got "${got}" want "${want}"`)
+    }
+  }
+  check('tool phrases map name+args to honest sentences', phraseOk)
+
+  check('no tools yet narrates Thinking', narrate({ tools: [] }) === 'Thinking…')
+  check(
+    'all tools done narrates Writing the answer',
+    narrate({ tools: [{ name: 'x', done: true }] }) === 'Writing the answer…'
+  )
+  check(
+    'parallel calls narrate a stable combined phrase',
+    narrate({
+      tools: [
+        { name: 'get_revision_history', args: { doc_id: 'A' }, done: false },
+        { name: 'get_revision_history', args: { doc_id: 'B' }, done: false },
+      ],
+    }) === 'Doing 2 things · Tracing the revision history of A…'
+  )
+
+  // --- pure result summaries ---
+  const summaries = [
+    [
+      'list_documents',
+      JSON.stringify({ counts: { physical_files: 3, logical_ids: 3 }, is_exhaustive: true }),
+      '3 documents · 3 logical IDs · exhaustive',
+    ],
+    ['search_corpus', JSON.stringify({ total: 12, obsolete_hits_hidden: 2 }), '12 passages · 2 obsolete hidden'],
+    [
+      'read_passages',
+      JSON.stringify({ items: [1, 2], status: 'obsolete', warnings: ['body is EMPTY'] }),
+      '2 passages · Obsolete · EMPTY',
+    ],
+    [
+      'get_revision_history',
+      JSON.stringify({ files_on_disk: [1, 2, 3], revisions_only_in_history: ['C'] }),
+      '3 revisions on disk · 1 only in history',
+    ],
+    [
+      'trace_references',
+      JSON.stringify({ incoming: [1], outgoing: [1, 2], dangling: 1 }),
+      '1 incoming · 2 outgoing · 1 dangling',
+    ],
+    [
+      'trace_references',
+      JSON.stringify({ kind: 'referenced_id_census', distinct_referenced: 40, with_file: 31, dangling: 9 }),
+      '40 referenced · 31 with files · 9 dangling',
+    ],
+  ]
+  let sumOk = true
+  for (const [name, payload, want] of summaries) {
+    const got = resultSummary(name, payload)?.text
+    if (got !== want) {
+      sumOk = false
+      console.log(`   summary mismatch ${name}: got "${got}" want "${want}"`)
+    }
+  }
+  check('result summaries read the real payload shapes', sumOk)
+  check(
+    'error payload yields a red error chip',
+    resultSummary('list_documents', JSON.stringify({ error: 'bad locator' }))?.error === true
+  )
+  check(
+    'non-JSON result yields no chip and does not throw',
+    resultSummary('list_documents', 'totally not json {[') === null
+  )
+  check(
+    'unknown payload shape yields no chip',
+    resultSummary('list_documents', JSON.stringify({ surprise: 1 })) === null
+  )
+
+  // --- integration: narration in the live panel ---
+  const enc = new TextEncoder()
+  let push, close
+  globalThis.fetch = url => {
+    url = String(url)
+    if (url.endsWith('/stats'))
+      return Promise.resolve({ ok: true, json: async () => ({ per_type: {} }) })
+    if (url.includes('/chat/stream'))
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        body: new ReadableStream({
+          start(c) {
+            push = e => c.enqueue(enc.encode(`data: ${JSON.stringify(e)}\n\n`))
+            close = () => c.close()
+          },
+        }),
+      })
+    return Promise.reject(new Error('unexpected ' + url))
+  }
+  dom.window.fetch = globalThis.fetch
+
+  const { default: App } = await import('../src/App.jsx')
+  prepStorage()
+  const root = createRoot(container)
+  await act(async () => root.render(React.createElement(App)))
+  await act(async () => {
+    await sleep(10)
+    click(container.querySelector('.example-btn'))
+    await sleep(20)
+  })
+  const statusText = () => container.querySelector('.activity-status')?.textContent || ''
+  check('narration starts at Thinking before any tool call', statusText().includes('Thinking…'))
+
+  await act(async () => {
+    push({ type: 'tool_call', call_id: 'c1', name: 'list_documents', args: { doc_type: 'ECR' } })
+    await sleep(420) // clear the 350ms anti-flicker floor
+  })
+  check(
+    'list_documents call narrates the catalog phrase',
+    statusText().includes('Querying the catalog for ECR documents…'),
+    statusText()
+  )
+
+  await act(async () => {
+    push({
+      type: 'tool_result',
+      call_id: 'c1',
+      name: 'list_documents',
+      content: JSON.stringify({ counts: { physical_files: 3, logical_ids: 3 }, is_exhaustive: true }),
+    })
+    push({ type: 'tool_call', call_id: 'c2', name: 'search_corpus', args: { query: 'leakage' } })
+    await sleep(420)
+  })
+  check(
+    'search_corpus call narrates the query phrase',
+    statusText().includes('Searching the corpus for "leakage"…'),
+    statusText()
+  )
+  const chip = container.querySelector('.tool-summary')
+  check(
+    'completed call shows its result summary chip',
+    !!chip && chip.textContent === '3 documents · 3 logical IDs · exhaustive',
+    chip ? chip.textContent : 'none'
+  )
+
+  // Collapsed panel still narrates.
+  await act(async () => click(container.querySelector('.activity-header')))
+  check('panel collapsed', !container.querySelector('.activity-detail'))
+  check(
+    'collapsed header shows the live phrase while streaming',
+    container.querySelector('.activity-header').textContent.includes('Searching the corpus for "leakage"'),
+    container.querySelector('.activity-header').textContent
+  )
+
+  // Malformed result must not throw and must render no chip for that entry.
+  await act(async () => {
+    push({ type: 'tool_result', call_id: 'c2', name: 'search_corpus', content: 'NOT JSON <<<' })
+    await sleep(420)
+  })
+  await act(async () => click(container.querySelector('.activity-header')))
+  const chips = [...container.querySelectorAll('.tool-summary')]
+  check('malformed result renders no chip (and did not throw)', chips.length === 1, `chips=${chips.length}`)
+
+  await act(async () => {
+    push({ type: 'final', content: 'Done.' })
+    push({ type: 'done' })
+    close()
+    await sleep(60)
+  })
+  check(
+    'header reverts to the tool-call count once finished',
+    container.querySelector('.activity-header').textContent.includes('2 tool calls'),
+    container.querySelector('.activity-header').textContent
+  )
+  check('narration line removed when not streaming', !container.querySelector('.activity-status'))
+  await act(async () => root.unmount())
+}
+
 console.log(failures === 0 ? 'ALL TESTS PASSED' : `${failures} FAILURE(S)`)
 process.exit(failures === 0 ? 0 : 1)

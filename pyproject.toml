@@ -7,7 +7,7 @@ dependencies = [
     "deepagents",
     "langchain",
     "langchain-openai",
-    "langchain-anthropic",
+    "langchain-anthropic>=1.5.1",
     "langchain-google-genai",
     "python-dotenv",
     "fastapi",
