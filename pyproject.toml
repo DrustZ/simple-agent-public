@@ -29,6 +29,8 @@ dev = [
 testpaths = ["evals"]
 markers = [
     "llm: makes real LLM calls; skipped unless RUN_LLM_EVALS=1",
+    "agentic_e2e: 100-case production agent-graph/tool evaluation; skipped unless RUN_AGENTIC_EVALS=1",
+    "live_provider_e2e: opt-in real-provider FastAPI SSE canary; skipped unless RUN_LIVE_PROVIDER_E2E=1",
 ]
 
 [build-system]

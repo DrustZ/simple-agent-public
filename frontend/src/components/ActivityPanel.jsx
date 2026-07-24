@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 function formatArgs(args) {
   if (!args || typeof args !== 'object') return ''
@@ -145,39 +145,65 @@ function ToolEntry({ tool, onToggle }) {
 
 export default function ActivityPanel({ turn, onTogglePanel, onToggleTool }) {
   const { tools, streaming, panelOpen } = turn
+  const scrollRef = useRef(null)
+  const stickRef = useRef(true)
+
+  // panelOpen is tri-state: null = auto (expanded while streaming, collapsed
+  // once the answer lands); true/false = explicit user choice, which sticks.
+  const expanded = panelOpen == null ? streaming : panelOpen
+  const n = tools.length
+
+  // While streaming, follow the newest entry only if already at the bottom.
+  useEffect(() => {
+    if (!expanded || !streaming) return
+    const el = scrollRef.current
+    if (el && stickRef.current) el.scrollTop = el.scrollHeight
+  }, [expanded, streaming, tools])
+
   if (!streaming && tools.length === 0) return null
 
-  const expanded = streaming || panelOpen
-  const n = tools.length
+  const onScroll = () => {
+    const el = scrollRef.current
+    if (el) stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+  }
 
   return (
     <div className={'activity' + (expanded ? ' activity-expanded' : '')}>
-      {!streaming && (
-        <button type="button" className="activity-summary" onClick={onTogglePanel}>
+      <button
+        type="button"
+        className="activity-header"
+        onClick={onTogglePanel}
+        aria-expanded={expanded}
+      >
+        <Chevron open={expanded} />
+        {streaming ? (
+          <span className="live-dot" aria-hidden="true" />
+        ) : (
           <span className="activity-summary-icon" aria-hidden="true">
             🔧
           </span>
-          <span>
-            {n} tool call{n === 1 ? '' : 's'}
-          </span>
-          <Chevron open={panelOpen} />
-        </button>
-      )}
+        )}
+        <span className="activity-header-label">
+          Agent activity
+          {n > 0 && (
+            <span className="activity-count">
+              {' '}
+              — {n} tool call{n === 1 ? '' : 's'}
+            </span>
+          )}
+        </span>
+      </button>
       {expanded && (
         <div className="activity-detail">
-          {streaming && (
-            <div className="activity-title">
-              <span className="live-dot" aria-hidden="true" />
-              Agent activity
-            </div>
-          )}
-          {tools.length > 0 && (
-            <ol className="tool-timeline">
-              {tools.map((t, i) => (
-                <ToolEntry key={i} tool={t} onToggle={() => onToggleTool(i)} />
-              ))}
-            </ol>
-          )}
+          <div className="activity-scroll" ref={scrollRef} onScroll={onScroll}>
+            {tools.length > 0 && (
+              <ol className="tool-timeline">
+                {tools.map((t, i) => (
+                  <ToolEntry key={i} tool={t} onToggle={() => onToggleTool(i)} />
+                ))}
+              </ol>
+            )}
+          </div>
           {streaming && <div className="activity-status">{statusText(turn)}</div>}
         </div>
       )}

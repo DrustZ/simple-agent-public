@@ -15,17 +15,21 @@ deadline, trace_id), authN/Z, and per-request agents.
 from __future__ import annotations
 
 import json
+import logging
 from functools import lru_cache
+from typing import Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from agent.core import make_agent
 from agent.tools import get_store
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI()
 
@@ -45,13 +49,13 @@ def _agent(model_str: str | None):
 
 
 class Message(BaseModel):
-    role: str
-    content: str
+    role: Literal["system", "user", "assistant"]
+    content: str = Field(min_length=1)
 
 
 class ChatRequest(BaseModel):
-    messages: list[Message]
-    model: str | None = None
+    messages: list[Message] = Field(min_length=1)
+    model: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def _text(content) -> str:
@@ -157,6 +161,7 @@ async def chat_stream(req: ChatRequest):
                     for msg in msgs:
                         for tc in getattr(msg, "tool_calls", None) or []:
                             yield sse({"type": "tool_call", "name": tc["name"],
+                                       "call_id": tc.get("id"),
                                        "args": {k: v for k, v in
                                                 (tc.get("args") or {}).items()
                                                 if v is not None}})
@@ -164,6 +169,7 @@ async def chat_stream(req: ChatRequest):
                             content = _text(msg.content)
                             yield sse({"type": "tool_result",
                                        "name": getattr(msg, "name", node),
+                                       "call_id": getattr(msg, "tool_call_id", None),
                                        "content": content[:50_000],
                                        "truncated": len(content) > 50_000,
                                        "preview": content[:400]})
@@ -173,9 +179,14 @@ async def chat_stream(req: ChatRequest):
                             if text.strip():
                                 final = text
                                 yield sse({"type": "status", "state": "writing"})
-            yield sse({"type": "final", "content": final})
-        except Exception as e:  # surface errors to the UI instead of dropping SSE
-            yield sse({"type": "error", "message": str(e)[:500]})
+            if final.strip():
+                yield sse({"type": "final", "content": final})
+            else:
+                yield sse({"type": "error", "message":
+                           "Agent completed without a final answer."})
+        except Exception:  # keep provider/internal details out of the browser
+            logger.exception("streaming agent request failed")
+            yield sse({"type": "error", "message": "Agent request failed."})
         yield sse({"type": "done"})
 
     return StreamingResponse(gen(), media_type="text/event-stream",

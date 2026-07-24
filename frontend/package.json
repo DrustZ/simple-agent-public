@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test:dom": "esbuild tests/citation-click.test.jsx --bundle --platform=node --format=esm --jsx=automatic --external:jsdom --loader:.css=empty --outfile=.test-build/citation-click.test.mjs --log-level=error && node .test-build/citation-click.test.mjs"
+    "test:dom": "esbuild tests/citation-click.test.jsx --bundle --platform=node --format=esm --jsx=automatic --external:jsdom --loader:.css=empty --outfile=.test-build/citation-click.test.mjs --log-level=error && node .test-build/citation-click.test.mjs",
+    "test:live-citation": "esbuild tests/live-citation-smoke.jsx --bundle --platform=node --format=esm --jsx=automatic --external:jsdom --loader:.css=empty --outfile=.test-build/live-citation-smoke.mjs --log-level=error && node .test-build/live-citation-smoke.mjs"
   },
   "dependencies": {
     "react": "^18.2.0",

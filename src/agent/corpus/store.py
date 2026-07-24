@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import tempfile
 import threading
 from pathlib import Path
 
@@ -73,9 +74,21 @@ class CorpusStore:
         # tool threads) must not race a half-built index
         with _BUILD_LOCK:
             if force or not self._index_fresh():
-                tmp = self.db_path.with_suffix(".tmp")
-                se.build_index(tmp, self.dir, self.manifest)
-                os.replace(tmp, self.db_path)
+                # A fixed corpus.tmp races across pytest/CLI/server processes.
+                # Use a unique sibling and publish only a fully closed SQLite
+                # file; concurrent builders may duplicate work but never share
+                # or expose a partial database.
+                fd, name = tempfile.mkstemp(
+                    prefix=".corpus-index-", suffix=".tmp", dir=self.dir,
+                )
+                os.close(fd)
+                tmp = Path(name)
+                tmp.unlink(missing_ok=True)
+                try:
+                    se.build_index(tmp, self.dir, self.manifest)
+                    os.replace(tmp, self.db_path)
+                finally:
+                    tmp.unlink(missing_ok=True)
 
     def _index_fresh(self) -> bool:
         if not self.db_path.exists():

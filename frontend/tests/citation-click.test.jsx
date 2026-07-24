@@ -60,6 +60,34 @@ const { default: AnswerMarkdown, DocLinkContext } = await import(
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const click = el =>
   el.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
+const sseResponse = events => {
+  const enc = new TextEncoder()
+  return {
+    ok: true,
+    status: 200,
+    body: new ReadableStream({
+      start(c) {
+        for (const event of events)
+          c.enqueue(enc.encode(`data: ${JSON.stringify(event)}\n\n`))
+        c.close()
+      },
+    }),
+  }
+}
+
+/**
+ * Fresh per-mount storage: the sidebar's reference sections are collapsed by
+ * default, so seed the UI prefs with "Example queries" open for tests that
+ * drive the app through those buttons.
+ */
+const prepStorage = (ui = { examplesOpen: true, corpusOpen: false, railed: false }) => {
+  try {
+    dom.window.localStorage.clear()
+    if (ui) dom.window.localStorage.setItem('medai.ui.v1', JSON.stringify(ui))
+  } catch {
+    /* storage unavailable */
+  }
+}
 
 let failures = 0
 function check(name, cond, extra = '') {
@@ -75,8 +103,8 @@ const container = dom.window.document.getElementById('root')
 {
   const calls = []
   const md = [
-    'Leakage limit is 100 uA [RSK-P01-010 Rev E, t:2:r:9] and was verified',
-    '[VVPR-P01-051 Rev C]. The limit appears again [RSK-P01-010 Rev E, t:2:r:9].',
+    'Dielectric and leakage tests passed [3P-P01-33 Rev A, s:#1] and were verified',
+    '[VVPR-P01-051 Rev C]. The result appears again [3P-P01-33 Rev A, s:#1].',
     'Old rev [DHF-P01-001 Rev B, Obsolete] superseded. See also RSK-P01-013 Rev C.',
   ].join(' ')
 
@@ -100,7 +128,7 @@ const container = dom.window.document.getElementById('root')
   )
   check(
     'tooltip carries full citation text',
-    refs[0]?.title === 'RSK-P01-010 Rev E, t:2:r:9',
+    refs[0]?.title === '3P-P01-33 Rev A, s:#1',
     `got "${refs[0]?.title}"`
   )
   check(
@@ -113,9 +141,9 @@ const container = dom.window.document.getElementById('root')
   check(
     'clicking marker fires callback with parsed spec',
     calls.length === 1 &&
-      calls[0].docId === 'RSK-P01-010' &&
-      calls[0].rev === 'E' &&
-      calls[0].locator === 't:2:r:9',
+      calls[0].docId === '3P-P01-33' &&
+      calls[0].rev === 'A' &&
+      calls[0].locator === 's:#1',
     JSON.stringify(calls)
   )
 
@@ -152,7 +180,7 @@ const container = dom.window.document.getElementById('root')
 // ---------------------------------------------------------------------------
 {
   const FINAL_MD =
-    'The leakage limit is defined in the risk file [RSK-P01-010 Rev E, t:2:r:9].'
+    'The dielectric and leakage tests passed [3P-P01-33 Rev A, s:#1].'
   // Full tool output (JSON, > 400 chars so it exceeds the old preview limit).
   const toolOutputObj = {
     rows: Array.from({ length: 40 }, (_, i) => ({ row: i, text: `electrical leakage test row ${i}` })),
@@ -191,7 +219,7 @@ const container = dom.window.document.getElementById('root')
       return Promise.resolve(
         sse([
           { type: 'status', state: 'thinking' },
-          { type: 'tool_call', name: 'read_document', args: { doc_id: 'RSK-P01-010', rev: 'E' } },
+          { type: 'tool_call', name: 'read_document', args: { doc_id: '3P-P01-33', rev: 'A' } },
           {
             type: 'tool_result',
             name: 'read_document',
@@ -217,6 +245,7 @@ const container = dom.window.document.getElementById('root')
   dom.window.fetch = globalThis.fetch
 
   const { default: App } = await import('../src/App.jsx')
+  prepStorage()
   const root = createRoot(container)
   await act(async () => {
     root.render(React.createElement(App))
@@ -245,9 +274,9 @@ const container = dom.window.document.getElementById('root')
   check(
     'viewer requested markdown endpoint with cited rev + locator',
     !!docCalls[0] &&
-      docCalls[0].includes('/doc/RSK-P01-010/markdown') &&
-      docCalls[0].includes('rev=E') &&
-      docCalls[0].includes(encodeURIComponent('t:2:r:9')),
+      docCalls[0].includes('/doc/3P-P01-33/markdown') &&
+      docCalls[0].includes('rev=A') &&
+      docCalls[0].includes(encodeURIComponent('s:#1')),
     docCalls[0] || ''
   )
   check(
@@ -257,17 +286,28 @@ const container = dom.window.document.getElementById('root')
   )
   check(
     'viewer header shows doc id',
-    !!viewer && viewer.textContent.includes('RSK-P01-010')
+    !!viewer && viewer.textContent.includes('3P-P01-33')
   )
 
-  // --- Agent activity panel: full tool input/output ---
-  const summary = container.querySelector('.activity-summary')
+  // --- Agent activity panel: foldable panel + full tool input/output ---
+  const summary = container.querySelector('.activity-header')
   check(
-    'post-answer summary shows tool call count',
-    !!summary && summary.textContent.includes('2 tool calls'),
-    summary ? summary.textContent : 'no summary'
+    'panel header shows label and tool call count',
+    !!summary && summary.textContent.includes('Agent activity') &&
+      summary.textContent.includes('2 tool calls'),
+    summary ? summary.textContent : 'no header'
+  )
+  check(
+    'panel AUTO-COLLAPSED after final answer',
+    !container.querySelector('.activity-detail') && summary.getAttribute('aria-expanded') === 'false'
   )
   await act(async () => click(summary))
+  check(
+    'clicking header expands the timeline',
+    !!container.querySelector('.activity-detail') &&
+      summary.getAttribute('aria-expanded') === 'true'
+  )
+  check('expanded timeline is inside a capped scroll area', !!container.querySelector('.activity-scroll'))
 
   const heads = [...container.querySelectorAll('.tool-head')]
   check('timeline shows both tool entries', heads.length === 2, `got ${heads.length}`)
@@ -283,7 +323,7 @@ const container = dom.window.document.getElementById('root')
   const inputBody = blocks[0]?.querySelector('.tool-block-body')
   check(
     'Input block pretty-prints args JSON',
-    !!inputBody && inputBody.textContent.includes('"doc_id": "RSK-P01-010"'),
+    !!inputBody && inputBody.textContent.includes('"doc_id": "3P-P01-33"'),
     inputBody ? inputBody.textContent.slice(0, 80) : ''
   )
 
@@ -320,6 +360,90 @@ const container = dom.window.document.getElementById('root')
     'preview-only entry has no truncated footer',
     !!previewBody && !previewBody.textContent.includes('truncated')
   )
+
+  // Header toggle collapses the whole panel again (entries disappear).
+  await act(async () => click(container.querySelector('.activity-header')))
+  check(
+    'header toggle collapses the entire timeline',
+    !container.querySelector('.activity-detail') &&
+      container.querySelectorAll('.tool-head').length === 0
+  )
+
+  await act(async () => root.unmount())
+}
+
+// ---------------------------------------------------------------------------
+// Test 2b: streaming default = expanded; manual expand survives the `final`
+// event (auto-collapse must not override an explicit user choice).
+// ---------------------------------------------------------------------------
+{
+  const enc = new TextEncoder()
+  let pushEvent, closeStream
+  globalThis.fetch = url => {
+    url = String(url)
+    if (url.endsWith('/stats')) return Promise.resolve({ ok: true, json: async () => ({ per_type: {} }) })
+    if (url.includes('/chat/stream')) {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        body: new ReadableStream({
+          start(c) {
+            pushEvent = e => c.enqueue(enc.encode(`data: ${JSON.stringify(e)}\n\n`))
+            closeStream = () => c.close()
+          },
+        }),
+      })
+    }
+    return Promise.reject(new Error('unexpected ' + url))
+  }
+  dom.window.fetch = globalThis.fetch
+
+  const { default: App } = await import('../src/App.jsx')
+  prepStorage()
+  const root = createRoot(container)
+  await act(async () => {
+    root.render(React.createElement(App))
+  })
+  await act(async () => {
+    await sleep(10)
+  })
+  await act(async () => {
+    click(container.querySelector('.example-btn'))
+    await sleep(20)
+  })
+  await act(async () => {
+    pushEvent({ type: 'tool_call', name: 'list_documents', args: { doc_type: 'ECR' } })
+    pushEvent({ type: 'tool_result', name: 'list_documents', content: '["ECR-P01-021"]' })
+    await sleep(20)
+  })
+
+  check(
+    'panel is EXPANDED by default while streaming',
+    !!container.querySelector('.activity-detail') &&
+      container.querySelector('.activity-header').getAttribute('aria-expanded') === 'true'
+  )
+  check('live status line shown while streaming', !!container.querySelector('.activity-status'))
+
+  // User explicitly expands (toggle off then on) -> explicit true must stick.
+  await act(async () => click(container.querySelector('.activity-header')))
+  check('manual collapse while streaming works', !container.querySelector('.activity-detail'))
+  await act(async () => click(container.querySelector('.activity-header')))
+  check('manual re-expand while streaming works', !!container.querySelector('.activity-detail'))
+
+  await act(async () => {
+    pushEvent({ type: 'final', content: 'Answer body with no citations.' })
+    pushEvent({ type: 'done' })
+    closeStream()
+    await sleep(40)
+  })
+
+  check(
+    'MANUAL expand survives the final event (no auto-collapse override)',
+    !!container.querySelector('.activity-detail') &&
+      container.querySelector('.activity-header').getAttribute('aria-expanded') === 'true'
+  )
+  check('answer rendered alongside expanded panel', container.textContent.includes('Answer body with no citations.'))
+  check('status line removed once streaming ends', !container.querySelector('.activity-status'))
 
   await act(async () => root.unmount())
 }
@@ -595,6 +719,539 @@ const container = dom.window.document.getElementById('root')
     'chars-window body renders',
     !!container.querySelector('.viewer-markdown') &&
       container.querySelector('.viewer-markdown').textContent.includes('Some prose body.')
+  )
+  await act(async () => root2.unmount())
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: protocol correlation — reverse-order results for two same-name calls
+// must remain attached to their call_id, never to the first pending name.
+// ---------------------------------------------------------------------------
+{
+  globalThis.fetch = (url, opts = {}) => {
+    url = String(url)
+    if (url.endsWith('/stats'))
+      return Promise.resolve({ ok: true, json: async () => ({ per_type: {} }) })
+    if (url.includes('/chat/stream'))
+      return Promise.resolve(
+        sseResponse([
+          { type: 'tool_call', call_id: 'call-a', name: 'search_corpus', args: { query: 'alpha' } },
+          { type: 'tool_call', call_id: 'call-b', name: 'search_corpus', args: { query: 'beta' } },
+          { type: 'tool_result', call_id: 'call-b', name: 'search_corpus', content: 'BETA-RESULT' },
+          { type: 'tool_result', call_id: 'call-a', name: 'search_corpus', content: 'ALPHA-RESULT' },
+          { type: 'final', content: 'Compared.' },
+          { type: 'done' },
+        ])
+      )
+    return Promise.reject(new Error('unexpected ' + url + JSON.stringify(opts)))
+  }
+  dom.window.fetch = globalThis.fetch
+
+  const { default: App } = await import('../src/App.jsx')
+  prepStorage()
+  const root = createRoot(container)
+  await act(async () => root.render(React.createElement(App)))
+  await act(async () => {
+    await sleep(10)
+    click(container.querySelector('.example-btn'))
+    await sleep(40)
+  })
+  await act(async () => click(container.querySelector('.activity-header')))
+  const entries = [...container.querySelectorAll('.tool-entry')]
+  await act(async () => click(entries[0].querySelector('.tool-head')))
+  await act(async () => click(entries[1].querySelector('.tool-head')))
+  check(
+    'call_id keeps reverse-order same-name result A with input A',
+    entries[0].textContent.includes('query="alpha"') && entries[0].textContent.includes('ALPHA-RESULT'),
+    entries[0].textContent
+  )
+  check(
+    'call_id keeps reverse-order same-name result B with input B',
+    entries[1].textContent.includes('query="beta"') && entries[1].textContent.includes('BETA-RESULT'),
+    entries[1].textContent
+  )
+  await act(async () => root.unmount())
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: the browser owns session state and must resend completed history on
+// every turn, including the previous assistant answer.
+// ---------------------------------------------------------------------------
+{
+  const requests = []
+  globalThis.fetch = (url, opts = {}) => {
+    url = String(url)
+    if (url.endsWith('/stats'))
+      return Promise.resolve({ ok: true, json: async () => ({ per_type: {} }) })
+    if (url.includes('/chat/stream')) {
+      requests.push(JSON.parse(opts.body))
+      const n = requests.length
+      return Promise.resolve(
+        sseResponse([
+          { type: 'final', content: `ANSWER-${n}` },
+          { type: 'done' },
+        ])
+      )
+    }
+    return Promise.reject(new Error('unexpected ' + url))
+  }
+  dom.window.fetch = globalThis.fetch
+
+  const { default: App } = await import('../src/App.jsx')
+  prepStorage()
+  const root = createRoot(container)
+  await act(async () => root.render(React.createElement(App)))
+  await act(async () => {
+    await sleep(10)
+    click(container.querySelectorAll('.example-btn')[0])
+    await sleep(30)
+  })
+  // Separate React acts so the second handler closes over committed turn state.
+  await act(async () => {
+    click(container.querySelectorAll('.example-btn')[1])
+    await sleep(30)
+  })
+  check('two user turns issue two stream requests', requests.length === 2, JSON.stringify(requests))
+  check(
+    'second request resends exact user/assistant/user history',
+    requests[1]?.messages?.length === 3 &&
+      requests[1].messages[0].role === 'user' &&
+      requests[1].messages[1].role === 'assistant' &&
+      requests[1].messages[1].content === 'ANSWER-1' &&
+      requests[1].messages[2].role === 'user',
+    JSON.stringify(requests[1])
+  )
+  await act(async () => root.unmount())
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: explicit SSE error and unexpected EOF are visible; neither silently
+// becomes an empty assistant turn or invokes the non-stream endpoint.
+// ---------------------------------------------------------------------------
+{
+  let nonstreamCalls = 0
+  globalThis.fetch = url => {
+    url = String(url)
+    if (url.endsWith('/stats'))
+      return Promise.resolve({ ok: true, json: async () => ({ per_type: {} }) })
+    if (url.includes('/chat/stream'))
+      return Promise.resolve(
+        sseResponse([
+          { type: 'error', message: 'Safe structured failure.' },
+          { type: 'done' },
+        ])
+      )
+    if (url.endsWith('/chat')) {
+      nonstreamCalls++
+      return Promise.resolve({ ok: true, json: async () => ({ reply: 'wrong fallback' }) })
+    }
+    return Promise.reject(new Error('unexpected ' + url))
+  }
+  dom.window.fetch = globalThis.fetch
+  const { default: App } = await import('../src/App.jsx')
+  prepStorage()
+  const root = createRoot(container)
+  await act(async () => root.render(React.createElement(App)))
+  await act(async () => {
+    await sleep(10)
+    click(container.querySelector('.example-btn'))
+    await sleep(30)
+  })
+  check(
+    'SSE error renders an accessible alert',
+    container.querySelector('[role="alert"]')?.textContent.includes('Safe structured failure.')
+  )
+  check('SSE error never triggers non-stream fallback', nonstreamCalls === 0)
+  await act(async () => root.unmount())
+
+  globalThis.fetch = url => {
+    url = String(url)
+    if (url.endsWith('/stats'))
+      return Promise.resolve({ ok: true, json: async () => ({ per_type: {} }) })
+    if (url.includes('/chat/stream'))
+      return Promise.resolve(sseResponse([{ type: 'status', state: 'thinking' }]))
+    return Promise.reject(new Error('unexpected fallback ' + url))
+  }
+  dom.window.fetch = globalThis.fetch
+  prepStorage()
+  const root2 = createRoot(container)
+  await act(async () => root2.render(React.createElement(App)))
+  await act(async () => {
+    await sleep(10)
+    click(container.querySelector('.example-btn'))
+    await sleep(30)
+  })
+  check(
+    'stream ending without final/error is surfaced',
+    container.querySelector('[role="alert"]')?.textContent.includes('Stream ended unexpectedly.')
+  )
+  await act(async () => root2.unmount())
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: compatibility fallback is limited to an unreachable/absent stream;
+// HTTP policy/provider failures must not cause a duplicate non-stream run.
+// ---------------------------------------------------------------------------
+{
+  const calls = []
+  globalThis.fetch = (url, opts = {}) => {
+    url = String(url)
+    calls.push(url)
+    if (url.endsWith('/stats'))
+      return Promise.resolve({ ok: true, json: async () => ({ per_type: {} }) })
+    if (url.includes('/chat/stream')) return Promise.reject(new TypeError('network unavailable'))
+    if (url.endsWith('/chat'))
+      return Promise.resolve({ ok: true, json: async () => ({ reply: 'FALLBACK-ANSWER' }) })
+    return Promise.reject(new Error('unexpected ' + url + JSON.stringify(opts)))
+  }
+  dom.window.fetch = globalThis.fetch
+  const { default: App } = await import('../src/App.jsx')
+  prepStorage()
+  const root = createRoot(container)
+  await act(async () => root.render(React.createElement(App)))
+  await act(async () => {
+    await sleep(10)
+    click(container.querySelector('.example-btn'))
+    await sleep(30)
+  })
+  check('network-unreachable stream falls back exactly once', calls.filter(x => x.endsWith('/chat')).length === 1)
+  check('fallback answer renders', container.textContent.includes('FALLBACK-ANSWER'))
+  await act(async () => root.unmount())
+
+  let forbiddenFallbacks = 0
+  globalThis.fetch = url => {
+    url = String(url)
+    if (url.endsWith('/stats'))
+      return Promise.resolve({ ok: true, json: async () => ({ per_type: {} }) })
+    if (url.includes('/chat/stream'))
+      return Promise.resolve({ ok: false, status: 429, body: null })
+    if (url.endsWith('/chat')) {
+      forbiddenFallbacks++
+      return Promise.resolve({ ok: true, json: async () => ({ reply: 'duplicate' }) })
+    }
+    return Promise.reject(new Error('unexpected ' + url))
+  }
+  dom.window.fetch = globalThis.fetch
+  prepStorage()
+  const root2 = createRoot(container)
+  await act(async () => root2.render(React.createElement(App)))
+  await act(async () => {
+    await sleep(10)
+    click(container.querySelector('.example-btn'))
+    await sleep(30)
+  })
+  check('HTTP 429 never triggers a duplicate fallback run', forbiddenFallbacks === 0)
+  check('HTTP 429 is visible to the user', container.querySelector('[role="alert"]')?.textContent.includes('HTTP 429'))
+  await act(async () => root2.unmount())
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: Stop aborts the active request, renders a stopped state, and does not
+// invoke fallback. This is the client-side cancellation contract.
+// ---------------------------------------------------------------------------
+{
+  let fallbackCalls = 0
+  globalThis.fetch = (url, opts = {}) => {
+    url = String(url)
+    if (url.endsWith('/stats'))
+      return Promise.resolve({ ok: true, json: async () => ({ per_type: {} }) })
+    if (url.includes('/chat/stream'))
+      return new Promise((resolve, reject) => {
+        opts.signal.addEventListener('abort', () =>
+          reject(new dom.window.DOMException('aborted', 'AbortError'))
+        )
+      })
+    if (url.endsWith('/chat')) {
+      fallbackCalls++
+      return Promise.reject(new Error('must not fallback'))
+    }
+    return Promise.reject(new Error('unexpected ' + url))
+  }
+  dom.window.fetch = globalThis.fetch
+  const { default: App } = await import('../src/App.jsx')
+  prepStorage()
+  const root = createRoot(container)
+  await act(async () => root.render(React.createElement(App)))
+  await act(async () => {
+    await sleep(10)
+    click(container.querySelector('.example-btn'))
+    await sleep(10)
+  })
+  check('Stop button appears during the active request', !!container.querySelector('.btn-stop'))
+  await act(async () => {
+    click(container.querySelector('.btn-stop'))
+    await sleep(30)
+  })
+  check('abort renders Generation stopped state', container.textContent.includes('Generation stopped.'))
+  check('abort never triggers compatibility fallback', fallbackCalls === 0)
+  check('Stop button disappears after abort', !container.querySelector('.btn-stop'))
+  await act(async () => root.unmount())
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: conversation sessions — new chat, switching, delete/undo, and
+// persistence across a simulated reload. Sessions are purely client-side.
+// ---------------------------------------------------------------------------
+{
+  const answers = []
+  globalThis.fetch = (url, opts = {}) => {
+    url = String(url)
+    if (url.endsWith('/stats'))
+      return Promise.resolve({ ok: true, json: async () => ({ per_type: {}, total_files: 189, corpus_version: 'mfst-test' }) })
+    if (url.includes('/chat/stream')) {
+      const body = JSON.parse(opts.body)
+      const answer = `REPLY-${body.messages[body.messages.length - 1].content.slice(0, 12)}`
+      answers.push(answer)
+      return Promise.resolve(sseResponse([{ type: 'final', content: answer }, { type: 'done' }]))
+    }
+    return Promise.reject(new Error('unexpected ' + url))
+  }
+  dom.window.fetch = globalThis.fetch
+
+  const { default: App } = await import('../src/App.jsx')
+  prepStorage()
+  const root = createRoot(container)
+  await act(async () => root.render(React.createElement(App)))
+  await act(async () => {
+    await sleep(10)
+  })
+
+  const examples = () => [...container.querySelectorAll('.example-btn')]
+  const rows = () => [...container.querySelectorAll('.conv-row')]
+
+  // First conversation
+  await act(async () => {
+    click(examples()[0])
+    await sleep(30)
+  })
+  const firstText = container.querySelector('.chat-inner').textContent
+  check('first session shows its answer', firstText.includes('REPLY-'), firstText.slice(0, 80))
+  check('conversation row titled from first user message', rows().length === 1 &&
+    rows()[0].textContent.includes('Find the Bill of Materials'), rows()[0]?.textContent)
+
+  // New chat -> empty session, becomes active, old one kept
+  await act(async () => {
+    click(container.querySelector('.new-chat-btn'))
+    await sleep(20)
+  })
+  check('new chat creates a second conversation', rows().length === 2, `rows=${rows().length}`)
+  check('new chat starts empty', !!container.querySelector('.empty-state'))
+  await act(async () => {
+    click(examples()[1])
+    await sleep(30)
+  })
+  check(
+    'second session has its own answer',
+    container.querySelector('.chat-inner').textContent.includes('REPLY-Where is the'),
+    container.querySelector('.chat-inner').textContent.slice(0, 100)
+  )
+
+  // Switch back to the first conversation
+  const firstRow = rows().find(r => r.textContent.includes('Find the Bill of Materials'))
+  await act(async () => {
+    click(firstRow.querySelector('.conv-main'))
+    await sleep(20)
+  })
+  check(
+    'switching restores the first session messages',
+    container.querySelector('.chat-inner').textContent.includes('Find the Bill of Materials') &&
+      !container.querySelector('.chat-inner').textContent.includes('Where is the 510'),
+    container.querySelector('.chat-inner').textContent.slice(0, 120)
+  )
+  check(
+    'active row is marked',
+    container.querySelector('.conv-row-active')?.textContent.includes('Find the Bill of Materials')
+  )
+
+  // Delete the active conversation -> re-targets to the remaining one
+  const activeRow = container.querySelector('.conv-row-active')
+  await act(async () => click(activeRow.querySelector('.conv-menu-btn')))
+  await act(async () => {
+    click([...activeRow.querySelectorAll('.conv-menu button')].find(b => b.textContent === 'Delete'))
+    await sleep(20)
+  })
+  check('delete removes the row', rows().length === 1, `rows=${rows().length}`)
+  check(
+    'delete re-targets to the remaining conversation',
+    container.querySelector('.conv-row-active')?.textContent.includes('Where is the 510'),
+    container.querySelector('.conv-row-active')?.textContent
+  )
+  check('undo affordance offered', !!container.querySelector('.undo-row'))
+
+  await act(async () => {
+    click(container.querySelector('.undo-row button'))
+    await sleep(20)
+  })
+  check('undo restores the deleted conversation', rows().length === 2, `rows=${rows().length}`)
+
+  // Rename
+  const target = rows().find(r => r.textContent.includes('Find the Bill of Materials'))
+  await act(async () => click(target.querySelector('.conv-menu-btn')))
+  await act(async () => {
+    click([...target.querySelectorAll('.conv-menu button')].find(b => b.textContent === 'Rename'))
+  })
+  const nameInput = container.querySelector('.conv-rename')
+  check('rename shows an inline input', !!nameInput)
+  await act(async () => {
+    nameInput.value = 'BOM investigation'
+    nameInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    nameInput.dispatchEvent(
+      new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true })
+    )
+    await sleep(20)
+  })
+  check(
+    'rename commits on Enter',
+    rows().some(r => r.textContent.includes('BOM investigation')),
+    rows().map(r => r.textContent).join(' | ')
+  )
+
+  // Let the debounced save flush, then simulate a reload by re-mounting.
+  await act(async () => {
+    await sleep(500)
+  })
+  await act(async () => root.unmount())
+
+  const root2 = createRoot(container)
+  await act(async () => root2.render(React.createElement(App)))
+  await act(async () => {
+    await sleep(20)
+  })
+  check(
+    'sessions survive a simulated reload',
+    [...container.querySelectorAll('.conv-row')].length === 2,
+    `rows=${[...container.querySelectorAll('.conv-row')].length}`
+  )
+  check(
+    'renamed title persisted',
+    container.textContent.includes('BOM investigation')
+  )
+  check(
+    'restored session still renders its messages',
+    container.querySelector('.chat-inner').textContent.includes('REPLY-')
+  )
+  await act(async () => root2.unmount())
+
+  // Quota failure on write must never throw into the UI.
+  const realSet = dom.window.localStorage.setItem.bind(dom.window.localStorage)
+  dom.window.localStorage.setItem = () => {
+    const err = new Error('quota')
+    err.name = 'QuotaExceededError'
+    throw err
+  }
+  let threw = null
+  try {
+    const root3 = createRoot(container)
+    await act(async () => root3.render(React.createElement(App)))
+    await act(async () => {
+      click(container.querySelector('.new-chat-btn'))
+      await sleep(500) // let the debounced save attempt run
+    })
+    check('app still usable when storage quota fails', !!container.querySelector('.new-chat-btn'))
+    await act(async () => root3.unmount())
+  } catch (e) {
+    threw = e
+  } finally {
+    dom.window.localStorage.setItem = realSet
+  }
+  check('QuotaExceededError does not propagate into the UI', threw === null, String(threw))
+}
+
+// ---------------------------------------------------------------------------
+// Test 11: sidebar drawer — pin/rail toggle, hover peek + delayed retract,
+// persistence of the pinned state, and select-while-peeked retracting.
+// ---------------------------------------------------------------------------
+{
+  globalThis.fetch = url => {
+    url = String(url)
+    if (String(url).endsWith('/stats'))
+      return Promise.resolve({ ok: true, json: async () => ({ per_type: {}, total_files: 189 }) })
+    if (String(url).includes('/chat/stream'))
+      return Promise.resolve(sseResponse([{ type: 'final', content: 'ok' }, { type: 'done' }]))
+    return Promise.reject(new Error('unexpected ' + url))
+  }
+  dom.window.fetch = globalThis.fetch
+
+  const { default: App } = await import('../src/App.jsx')
+  prepStorage()
+  const root = createRoot(container)
+  await act(async () => root.render(React.createElement(App)))
+  await act(async () => {
+    await sleep(10)
+  })
+
+  const sidebar = () => container.querySelector('[data-testid="sidebar"]')
+  const mouse = (el, type) =>
+    el.dispatchEvent(new dom.window.MouseEvent(type, { bubbles: false, cancelable: true }))
+
+  check('sidebar starts expanded (pinned)', !sidebar().classList.contains('sidebar-railed'))
+  check('no rail icons while expanded', !container.querySelector('.rail'))
+
+  await act(async () => click(container.querySelector('.pin-btn')))
+  check('toggle collapses to rail', sidebar().classList.contains('sidebar-railed'))
+  check('rail icon strip renders', !!container.querySelector('.rail'))
+  check(
+    'rail exposes new-chat and section icons with tooltips',
+    [...container.querySelectorAll('.rail-btn')].map(b => b.title).join('|') ===
+      'New chat|Example queries|Corpus overview',
+    [...container.querySelectorAll('.rail-btn')].map(b => b.title).join('|')
+  )
+
+  // Hover peek: overlay opens with no layout change, retracts after a delay.
+  await act(async () => mouse(sidebar(), 'mouseenter'))
+  check('hover on rail peeks the full panel open', sidebar().classList.contains('sidebar-peeked'))
+  check('peeked panel is still railed (overlay, no reflow)', sidebar().classList.contains('sidebar-railed'))
+
+  await act(async () => mouse(sidebar(), 'mouseleave'))
+  check('peek does not retract immediately (delay protects diagonal paths)',
+    sidebar().classList.contains('sidebar-peeked'))
+  await act(async () => {
+    await sleep(320)
+  })
+  check('peek retracts after the delay', !sidebar().classList.contains('sidebar-peeked'))
+
+  // Clicking a conversation while peeked switches and retracts.
+  await act(async () => {
+    click(container.querySelector('.example-btn'))
+    await sleep(30)
+  })
+  await act(async () => {
+    click(container.querySelector('.new-chat-btn'))
+    await sleep(20)
+  })
+  await act(async () => mouse(sidebar(), 'mouseenter'))
+  check('peeked again before selecting', sidebar().classList.contains('sidebar-peeked'))
+  const targetRow = [...container.querySelectorAll('.conv-row')].find(r =>
+    r.textContent.includes('Find the Bill of Materials')
+  )
+  await act(async () => {
+    click(targetRow.querySelector('.conv-main'))
+    await sleep(10)
+  })
+  check(
+    'selecting while peeked switches session',
+    container.querySelector('.chat-inner').textContent.includes('Find the Bill of Materials')
+  )
+  check('selecting while peeked retracts the peek', !sidebar().classList.contains('sidebar-peeked'))
+
+  // Pinned state persists across a remount.
+  await act(async () => {
+    await sleep(50)
+  })
+  await act(async () => root.unmount())
+  const root2 = createRoot(container)
+  await act(async () => root2.render(React.createElement(App)))
+  await act(async () => {
+    await sleep(20)
+  })
+  check(
+    'railed (unpinned) state persists across a remount',
+    container.querySelector('[data-testid="sidebar"]').classList.contains('sidebar-railed')
+  )
+  await act(async () => click(container.querySelector('.pin-btn')))
+  check(
+    'toggle re-pins to full width',
+    !container.querySelector('[data-testid="sidebar"]').classList.contains('sidebar-railed')
   )
   await act(async () => root2.unmount())
 }

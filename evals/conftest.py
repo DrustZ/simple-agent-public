@@ -21,12 +21,16 @@ CONVERTED = ROOT / "medAIdata" / "converted_md"
 
 
 def pytest_collection_modifyitems(config, items):
-    if os.environ.get("RUN_LLM_EVALS") == "1":
-        return
-    skip = pytest.mark.skip(reason="LLM eval; set RUN_LLM_EVALS=1 to run")
     for item in items:
-        if "llm" in item.keywords:
-            item.add_marker(skip)
+        if "agentic_e2e" in item.keywords:
+            if os.environ.get("RUN_AGENTIC_EVALS") != "1":
+                item.add_marker(pytest.mark.skip(
+                    reason="120-case real-agent eval; set RUN_AGENTIC_EVALS=1 to run"
+                ))
+        elif "llm" in item.keywords and os.environ.get("RUN_LLM_EVALS") != "1":
+            item.add_marker(pytest.mark.skip(
+                reason="LLM eval; set RUN_LLM_EVALS=1 to run"
+            ))
 
 
 @pytest.fixture(scope="session")

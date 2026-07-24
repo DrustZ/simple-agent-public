@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -90,13 +92,24 @@ def _extract_table(tbl: Table) -> tuple[list[dict], int]:
 
 
 def _md_table(rows: list[dict]) -> list[str]:
+    """GFM table sized by the WIDEST row, not the first one.
+
+    Flattened workbooks routinely open with a merged banner row (one cell with
+    gridSpan=7). Sizing the separator from that row yields a 1-column GFM table
+    and every data column is silently dropped by the markdown parser — the
+    cited evidence row would render as a single cell in the viewer.
+    """
+    if not rows:
+        return [""]
+    width = max(len(row["cells"]) for row in rows)
     out = []
     for i, row in enumerate(rows):
-        line = "| " + " | ".join(
-            c["text"].replace("|", "\\|").replace("\n", " ") for c in row["cells"]) + " |"
-        out.append(line)
+        cells = [c["text"].replace("|", "\\|").replace("\n", " ")
+                 for c in row["cells"]]
+        cells += [""] * (width - len(cells))
+        out.append("| " + " | ".join(cells) + " |")
         if i == 0:
-            out.append("|" + "---|" * len(row["cells"]))
+            out.append("|" + "---|" * width)
     out.append("")
     return out
 
@@ -392,3 +405,45 @@ def convert_all(src: Path, dst: Path, verbose: bool = True) -> dict:
     }
     (dst / "stats.json").write_text(json.dumps(stats, indent=1, ensure_ascii=False), encoding="utf-8")
     return stats
+
+
+def convert_all_atomic(src: Path, dst: Path, verbose: bool = True) -> dict:
+    """Build a complete sibling snapshot before replacing a live corpus.
+
+    ``convert_all`` intentionally owns and clears its destination, which is
+    useful for temporary/test directories but unsafe when ``dst`` is serving
+    searches. This wrapper confines partial output to a staging directory and
+    keeps the prior snapshot available for rollback if conversion or publish
+    fails. The two directory renames leave only a tiny commit window instead
+    of exposing minutes of alphabetically partial documents.
+    """
+    src, dst = Path(src), Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(
+        prefix=f".{dst.name}.staging-", dir=dst.parent,
+    ))
+    backup = dst.parent / f".{dst.name}.previous-{os.getpid()}"
+    try:
+        stats = convert_all(src, staging, verbose=verbose)
+        # Publish a self-contained, query-ready snapshot. A conversion without
+        # its FTS/reference index would still expose a post-swap partial state.
+        from agent.corpus.store import CorpusStore
+
+        CorpusStore(staging).build()
+        if backup.exists():
+            shutil.rmtree(backup)
+        had_previous = dst.exists()
+        if had_previous:
+            os.replace(dst, backup)
+        try:
+            os.replace(staging, dst)
+        except Exception:
+            if had_previous and backup.exists() and not dst.exists():
+                os.replace(backup, dst)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
+        return stats
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)

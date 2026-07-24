@@ -46,7 +46,10 @@ From production analysis (2,601 conversations):
 
 **Built-in trap queries** (the brief's own examples are boobytrapped — evals must prove we found them):
 
-- *"510(k) summary"* — no such file. The story lives inside PLN-P01-061_E (K231372 NSE letter) and MEMO-P01-859 (K241567 clearance, 2024-12-06).
+- *"510(k) summary"* — no such file. The nearest evidence is PLN-P01-061_E
+  (K231372 NSE history) and an `N/A` row in MEMO-P01-859 labeled `K241567 - MX1
+  510k Clearance Letter`; the row is not the letter and does not by itself prove
+  clearance.
 - *"Rev C vs Rev D of the risk analysis"* — neither rev exists as a file (RSK-P01-010 has only `_A_Obsolete`, `_E-Obsolete`). The C→D descriptions survive in rev E's revision-history table ("moved DFMEA to RSK-P01-012... Refer to ECR-570").
 - *"How many ECRs?"* — 3 files; ~138 distinct ECR numbers cited in bodies. Counts from retrieved chunks are guaranteed wrong.
 - *"Find the BOM"* — **ambiguous**: BOM-055 is the top-level assembly BOM; BOM-079/BOM-101 are software BOMs. A professional answer disambiguates first, then resolves revision with stated evidence.
@@ -110,7 +113,11 @@ From production analysis (2,601 conversations):
 
 **Model policy** (Anthropic keys configured in `.env`): search/tool-loop agent runs on **`anthropic:claude-sonnet-5`** (fast, cheap, strong tool use — repo default); synthesis-heavy answers and any LLM-judge evals on **`anthropic:claude-opus-4-8`** via `--model` / judge fixture; smoke tests on Haiku if needed.
 
-**API cost** (dev day): agentic query ≈ 5–15 tool calls, 30–80k input tokens ⇒ ~$0.1–0.5 on Sonnet-class; full gated eval run (~30 cases) **$5–10**; whole day **< $80**. Optional embeddings (F9): < $1 one-time. All infra local (markdown + SQLite); ingestion re-runs are seconds.
+**API cost** (initial estimate, not a measured result): an agentic query may use
+5–15 tool calls and 30–80k input tokens.  The new 100-case runner records actual
+provider token usage and supports category/case filters; exact USD cost remains
+unreported until a versioned model-pricing table and a completed run exist.
+All deterministic corpus/tool evals remain local and free.
 
 **Effort**: 1 engineer × half day for P0 (S1 riskiest — filename irregularities + merged tables; mitigated by table-driven parser tests). F8 ≈ 45min each.
 

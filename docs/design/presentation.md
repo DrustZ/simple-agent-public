@@ -17,13 +17,14 @@ Suggested sequence (buttons are in the UI sidebar):
 |---|---|---|
 | 1 | How many ECRs are in the system? | Both count readings (3 files / 138 referenced / 135 dangling), set-semantics sentence, activity panel shows `list_documents` + census — *"the count comes from a catalog, not from retrieval"* |
 | 2 | What changed between Rev C and Rev D of the risk analysis? | Neither file exists, both survivors Obsolete — answer recovered from rev E's history rows with row-level citations; click the citation → viewer opens at the highlighted row |
-| 3 | Where is the 510(k) summary? | Honest absence + nearest evidence (K231372 NSE, K241567 clearance); *"absence is provable because the catalog is closed-world"* |
-| 4 | Trace electrical leakage testing from the risk file to the verification report | Watch the multi-hop tool timeline; chain ends at 3P-P01-33 with 3P-P01-28 flagged DANGLING (cited 179×, no file) and VVPR-P01-165 flagged empty |
+| 3 | Where is the 510(k) summary? | Honest absence + nearest evidence (K231372 NSE history; an `N/A` K241567 “Clearance Letter” row, not the letter itself); *"absence is provable because the catalog is closed-world"* |
+| 4 | Trace electrical leakage testing from the risk file to the verification report | Watch the multi-hop tool timeline; chain ends at 3P-P01-33 with 3P-P01-28 flagged DANGLING (10 incoming document/revision edges; 179 mentions in RSK-P01-013) and VVPR-P01-165 flagged empty |
 | 5 | Find the Bill of Materials for the MX1 | Disambiguation (assembly vs software BOM), `ambiguous` with candidates + basis, BOM-079 resolved by sw-version *against* rev-letter order |
-| 6 | Does our DHF include everything required by 21 CFR 820.30? | Scoped abstention: snapshot-completeness report (14 dangling refs) but **no regulatory verdict** — *"in this industry a fabricated compliance verdict is an audit finding"* |
+| 6 | Does our DHF include everything required by 21 CFR 820.30? | Scoped abstention: snapshot-completeness report (21 outgoing dangling targets) but **no regulatory verdict** — *"in this industry a fabricated compliance verdict is an audit finding"* |
 
-Then show the eval run live: `uv run pytest evals/ -q` (58 deterministic in ~1s)
-and mention `RUN_LLM_EVALS=1` runs 11 E2E agent tests.
+Then show the free eval run live: `uv run pytest evals/ -q`; report the counts
+from that command rather than a copied number. The 11 focused LLM cases and 100
+full agentic cases are explicitly gated and appear as skips by default.
 
 ## 2. Dimension-by-dimension: how each is met, how to talk about it
 
@@ -70,11 +71,13 @@ and mention `RUN_LLM_EVALS=1` runs 11 E2E agent tests.
   the relations; absence is an answer."
 
 ### D4 Evals
-- **Shape:** 3 tiers, 69 tests total — 11 catalog invariants (generated stats ×
-  independent recounts), 33 acceptance/regression cases, 14 brief-query
-  mappings, 11 gated E2E agent tests. Traps are development cases; typo/
-  paraphrase/no-answer cases are held out. Maturity labels ([INV]/[CASE]/
-  [METRIC]/[BACKLOG]) keep claims honest.
+- **Shape:** deterministic-first pyramid — legacy corpus/tool checks plus
+  agentic contract, grader-adversarial, retry/trace, and report checks run on
+  every `pytest`; 11 focused LLM tests plus the 100-case full agentic pack are
+  separately gated. The pack includes typo/paraphrase/no-answer/adversarial
+  cases; a frozen development vs
+  held-out split is still future work. Maturity labels ([INV]/[CASE]/[METRIC]/
+  [BACKLOG]) keep claims honest.
 - **Production story** (eval.md §6): ground truth *derived from the customer's
   own corpus* (counts, chains, dangling refs) → auto-generated per-tenant eval
   packs that run in-boundary — the answer to "no public gold data in life
@@ -128,5 +131,5 @@ and mention `RUN_LLM_EVALS=1` runs 11 E2E agent tests.
 |---|---|
 | Working fork/branch with implementation | branch `search-implementation` (src/agent/corpus, tools, prompts, server, frontend) |
 | `DESIGN.md` — approach, tradeoffs, with-more-time | ✅ + docs/design/* (product, architecture, implementation, qa, eval, extension, this file) |
-| Evals covering the query patterns | ✅ 69 tests; B1–B14 map the brief's queries 1:1 |
+| Evals covering the query patterns | ✅ B1–B14 deterministic mapping + 100-case agentic E2E pack (10 categories × 10) |
 | Live walkthrough + demo | §1 runbook; web UI with activity timeline + clickable citations; CLI fallback |

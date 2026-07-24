@@ -163,7 +163,9 @@ export default function DocViewer({ spec, onClose }) {
         } catch {
           /* non-JSON response */
         }
+        if (!r.ok) throw new Error(json?.error || `HTTP ${r.status}`)
         if (json == null) throw new Error(`HTTP ${r.status}`)
+        if (json.error) throw new Error(json.error)
         return json
       })
       .then(json => {

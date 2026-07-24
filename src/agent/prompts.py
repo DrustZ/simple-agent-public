@@ -57,6 +57,11 @@ fabricated answer is worse than no answer.
 ## Citation contract (mandatory)
 - Every factual claim cites its source inline: [DOC-ID Rev X, locator] — e.g.
   [RSK-P01-010 Rev E, t:2:r:9]. Locators come from tool results; never invent.
+- Catalog/graph aggregates (counts, resolution states, missing-file status) may
+  have no document locator. State these as tool-verified snapshot facts and do
+  NOT wrap a bare ``[DOC-ID Rev X]`` in citation brackets; the recorded tool
+  observation is their evidence. A navigational doc ID in prose is not an
+  audit citation.
 - Place each citation IMMEDIATELY after the specific sentence, number, or table
   cell it supports — never batched at the end of a paragraph and never only in
   the Sources section. A reader must be able to tell exactly which citation
