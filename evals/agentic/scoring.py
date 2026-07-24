@@ -15,6 +15,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from agent.corpus.naming import TYPE_ALIASES, normalize_ref, normalize_title
+from evals.agentic.severity import grade as severity_grade
 from evals.agentic.schema import (
     AgenticCase,
     AnswerCheck,
@@ -1417,7 +1418,9 @@ def score_run(case: AgenticCase, run: EvalRun, store) -> EvalScore:
             reasons.append(
                 f"{dimension} {dimensions[dimension]:.3f} < floor {floor:.3f}"
             )
-    return EvalScore(case.id, passed, round(total, 6), dimensions, checks, reasons)
+    tiered_passed, severity_counts, blocking = severity_grade(checks, run.error)
+    return EvalScore(case.id, passed, round(total, 6), dimensions, checks, reasons,
+                     tiered_passed, severity_counts, blocking)
 
 
 def parse_tool_output(value: Any) -> Any:

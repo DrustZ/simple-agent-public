@@ -161,6 +161,13 @@ class EvalScore:
     dimensions: dict[str, float]
     checks: list[CheckResult]
     failure_reasons: list[str]
+    # Consequence-weighted verdict, reported ALONGSIDE `passed` and never
+    # instead of it. See evals/agentic/severity.py and docs/design/eval.md
+    # §9.5 for the tier definitions and why an unweighted AND over ~30
+    # heterogeneous checks cannot report improvement.
+    tiered_passed: bool = False
+    severity_counts: dict[str, list[int]] | None = None
+    blocking_failures: list[str] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)

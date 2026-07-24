@@ -140,9 +140,15 @@ async def _main() -> int:
     )
     print(f"report: {output}")
     print(
-        f"pass: {summary['passed']}/{summary['selected_cases']} "
-        f"({summary['pass_rate']:.1%}), mean={summary['mean_score']:.3f}"
+        f"strict pass: {summary['passed']}/{summary['selected_cases']} "
+        f"({summary['pass_rate']:.1%})  |  tiered pass: "
+        f"{summary['tiered_passed']}/{summary['selected_cases']} "
+        f"({summary['tiered_pass_rate']:.1%}), mean={summary['mean_score']:.3f}"
     )
+    tiers = summary.get("severity_totals") or {}
+    print("  " + "  ".join(
+        f"{t}={v[0]}/{v[1]}={100 * v[0] / v[1]:.1f}%" if v[1] else f"{t}=n/a"
+        for t, v in tiers.items()))
     return 0 if summary["passed"] == len(selected) else 1
 
 

@@ -24,6 +24,12 @@ from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from agent.citations import (
+    finalize_answer,
+    observed_in,
+    repair_request,
+    unsupported_citations,
+)
 from agent.core import make_agent
 from agent.tools import get_store
 
@@ -168,7 +174,7 @@ def chat(req: ChatRequest):
     messages = [{"role": m.role, "content": m.content} for m in req.messages]
     result = _agent(req.model).invoke({"messages": messages},
                                       config={"recursion_limit": 80})
-    return {"reply": _text(result["messages"][-1].content)}
+    return {"reply": finalize_answer(_text(result["messages"][-1].content))}
 
 
 @app.post("/chat/stream")
@@ -194,7 +200,7 @@ async def chat_stream(req: ChatRequest):
 
     async def gen():
         yield sse({"type": "status", "state": "thinking"})
-        final = ""
+        final, observed = "", []
         try:
             # multi-mode: "updates" gives complete tool calls/results,
             # "messages" gives token-level text + summarized reasoning
@@ -228,6 +234,10 @@ async def chat_stream(req: ChatRequest):
                                                 if v is not None}})
                         if getattr(msg, "type", "") == "tool":
                             content = _text(msg.content)
+                            try:  # bind citations to spans actually returned
+                                observed.extend(observed_in(json.loads(content)))
+                            except (ValueError, TypeError):
+                                pass
                             yield sse({"type": "tool_result",
                                        "name": getattr(msg, "name", node),
                                        "call_id": getattr(msg, "tool_call_id", None),
@@ -241,7 +251,20 @@ async def chat_stream(req: ChatRequest):
                                 final = text
                                 yield sse({"type": "status", "state": "writing"})
             if final.strip():
-                yield sse({"type": "final", "content": final})
+                answer = finalize_answer(final, observed=observed)
+                # Publish-time self-check: never serve a citation to a span
+                # this conversation did not open (agent.citations).
+                bad = unsupported_citations(answer, get_store(), observed)
+                if bad:
+                    yield sse({"type": "status", "state": "verifying citations"})
+                    fixed = agent.invoke(
+                        {"messages": messages + [
+                            {"role": "user",
+                             "content": repair_request(bad, observed)}]},
+                        config={"recursion_limit": 80})
+                    answer = finalize_answer(
+                        _text(fixed["messages"][-1].content), observed=observed)
+                yield sse({"type": "final", "content": answer})
             else:
                 yield sse({"type": "error", "message":
                            "Agent completed without a final answer."})

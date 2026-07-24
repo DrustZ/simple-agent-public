@@ -17,6 +17,16 @@ from typing import Any
 
 from langchain_core.callbacks import UsageMetadataCallbackHandler
 
+from agent.citations import (
+    finalize_answer,
+    repair_request,
+    unsupported_citations,
+)
+
+# One corrective turn: enough to fix provenance, bounded so a model that
+# cannot satisfy the check does not loop.
+CITATION_REPAIR_TURNS = 1
+
 from evals.agentic.schema import (
     AgenticCase,
     CheckResult,
@@ -155,7 +165,39 @@ async def run_case(
                     },
                 )
             messages = list(result["messages"])
-            answers.append(message_text(messages[-1].content))
+            # The product post-processes citations before the answer reaches a
+            # user (agent.citations.finalize_answer); the eval scores the same
+            # text the product serves, not an intermediate the UI never shows.
+            def _observed():
+                return [(c.get("doc_id"), c.get("rev"), c.get("locator"))
+                        for c in trace.observed_citations]
+
+            answer = finalize_answer(
+                message_text(messages[-1].content), store, observed=_observed())
+            # Publish-time self-check. A citation to a span this conversation
+            # never opened is the one defect repair cannot fix, so the agent is
+            # asked to correct it before the answer is served (agent.citations).
+            for _ in range(CITATION_REPAIR_TURNS):
+                bad = unsupported_citations(answer, store, _observed())
+                if not bad:
+                    break
+                async with asyncio.timeout(timeout_seconds):
+                    result = await agent.ainvoke(
+                        {"messages": messages + [
+                            {"role": "user",
+                             "content": repair_request(bad, _observed())}]},
+                        config={"callbacks": [trace, usage],
+                                "recursion_limit": 80,
+                                "tags": ["agentic-eval", case.category, case.id,
+                                         "citation-repair"],
+                                "metadata": {"eval_case_id": case.id,
+                                             "model": model}},
+                    )
+                messages = list(result["messages"])
+                answer = finalize_answer(
+                    message_text(messages[-1].content), store,
+                    observed=_observed())
+            answers.append(answer)
     except Exception as exc:  # noqa: BLE001 - the run artifact must preserve failures
         retryable_error, fatal_error, error_status_code = _classify_exception(exc)
         error_type = type(exc).__name__
@@ -493,6 +535,23 @@ def build_summary(
         "selected_cases": selected_cases,
         "not_run": max(0, selected_cases - len(results)),
         "passed": sum(score.passed for _, _, score in results),
+        # Consequence-weighted verdict, reported next to the strict one and
+        # never in place of it (evals/agentic/severity.py, eval.md §9.5).
+        "tiered_passed": sum(score.tiered_passed for _, _, score in results),
+        "tiered_pass_rate": (
+            sum(score.tiered_passed for _, _, score in results) / selected_cases
+            if selected_cases
+            else 0
+        ),
+        "severity_totals": {
+            tier: [
+                sum((score.severity_counts or {}).get(tier, [0, 0])[0]
+                    for _, _, score in results),
+                sum((score.severity_counts or {}).get(tier, [0, 0])[1]
+                    for _, _, score in results),
+            ]
+            for tier in ("S1", "S2", "S3")
+        },
         "pass_rate": (
             sum(score.passed for _, _, score in results) / selected_cases
             if selected_cases

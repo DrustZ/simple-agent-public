@@ -410,15 +410,21 @@ class CorpusStore:
                 + (" AND cs.doc_type=?" if t else ""), [like])
 
         items = []
+        terms = {t.lower() for t in se._TOKEN_RE.findall(query)}
         for r in rows:
             doc = self._by_dir[r["dir"]]
             snip = r["snip"] or self._window(r["dir"], r["locator"], query)
-            # citation span = the chunk's CANONICAL text (re-readable via
-            # span_at), never the []-decorated display snippet
+            # A hit inside a row-group is narrowed to the row that actually
+            # matched: a citation must point at the evidence, not at the
+            # 10-row window the indexer happened to build around it.
+            loc = self._narrow_row_locator(r["dir"], r["locator"], terms)
+            span = self.span_at(r["doc_id"], r["rev"], loc) or r["text"]
+            # citation span = the CANONICAL text at that locator (re-readable
+            # via span_at), never the []-decorated display snippet
             items.append({"doc_id": r["doc_id"], "rev": r["rev"],
                           "status": r["file_status"], "kind": r["kind"],
                           "section": r["section"], "snippet": snip,
-                          "citation": self._cite(doc, r["locator"], r["text"])})
+                          "citation": self._cite(doc, loc, span)})
         out = {"items": items, "total": total, "match_kind": match_kind,
                "next_cursor": f"o:{off + limit}" if off + limit < total else None,
                "is_exhaustive": off + len(items) >= total,
@@ -547,6 +553,30 @@ class CorpusStore:
                         "nothing fits, the document is not in this snapshot",
                 "corpus_version": self.corpus_version}
 
+    def _narrow_row_locator(self, dir_: str, locator: str,
+                            terms: set[str]) -> str:
+        """`t:N:r:a-b` -> `t:N:r:<best matching row>`; other locators pass
+        through unchanged."""
+        parts = locator.split(":")
+        if not (locator.startswith("t:") and len(parts) >= 4 and "-" in parts[3]):
+            return locator
+        try:
+            tno = int(parts[1])
+            lo, hi = (int(x) for x in parts[3].split("-")[:2])
+        except ValueError:
+            return locator
+        rows = self.db.execute(
+            "SELECT r, cells FROM rows WHERE dir=? AND t=? AND r BETWEEN ? AND ? "
+            "ORDER BY r", (dir_, tno, lo, hi)).fetchall()
+        best, best_hits = None, 0
+        for row in rows:
+            text = " ".join((c.get("eff") or c["text"]).lower()
+                            for c in json.loads(row["cells"])).strip()
+            hits = sum(1 for t in terms if t in text)
+            if hits > best_hits:
+                best, best_hits = row["r"], hits
+        return f"t:{tno}:r:{best}" if best is not None else locator
+
     def _window(self, dir_: str, locator: str, query: str) -> str:
         row = self.db.execute(
             "SELECT text FROM chunk_store WHERE dir=? AND locator=?",
@@ -627,8 +657,11 @@ class CorpusStore:
         return md.split("---\n", 2)[-1]
 
     def _section_map(self, file: dict) -> list:
+        # An untitled heading would emit the locator `s:`, which is not
+        # addressable and parses as an empty citation. Its prose is still
+        # reachable — a linear read serves it as `s:#<n>`.
         secs = [{"locator": f"s:{h}", "heading": h}
-                for h in self._headings(file)]
+                for h in self._headings(file) if h]
         for tm in file["tables"]:
             secs.append({"locator": f"t:{tm['t']}", "table": tm["t"],
                          "section": tm["section"], "rows": tm["rows_kept"]})
@@ -638,11 +671,56 @@ class CorpusStore:
         return [ln.lstrip("# ").strip() for ln in self._md_body(file).splitlines()
                 if ln.startswith("#")]
 
+    def _prose_chunks(self, file: dict, want: str | None = None) -> list:
+        """Canonical prose units for a document: the SAME chunk rows (and
+        therefore the same locators) that search_corpus returns.
+
+        One span must have one name. Before this, reading linearly produced
+        `b:N`, reading a section produced `s:<heading>`, and searching produced
+        `s:<heading>#<n>` — three coordinates for the same text, so a citation
+        taken from one tool could never be matched against another."""
+        rows = self.db.execute(
+            "SELECT locator, section, text, kind FROM chunk_store WHERE dir=? "
+            "ORDER BY id", (file["dir"],)).fetchall()
+        rows = [r for r in rows if r["kind"] == "section"]
+        if want is not None:
+            return [r for r in rows if want in (r["section"] or "").lower()]
+        # Prose only, and deliberately so. Two variants were measured on the
+        # 20 hardest cases and both lost: interleaving table rows in document
+        # order (observation 74% -> 62%, rows crowd out narrative) and
+        # prose-first-then-rows on a 14k budget (pass 6/20 -> 2/20, the larger
+        # page dilutes the answer). Tables stay reachable via section_map's
+        # `t:N` locators, which is the route that actually works.
+        return rows
+
+    def _emit(self, file: dict, rows: list, out: dict, cursor: str,
+              off: int, budget: int = READ_BUDGET_CHARS) -> dict:
+        items, used, i = [], 0, off
+        while i < len(rows) and used < budget:
+            r = rows[i]
+            text = r["text"][:READ_BUDGET_CHARS]
+            item = {"locator": r["locator"], "section": r["section"],
+                    "text": text,
+                    "citation": self._cite(file, r["locator"], r["text"])}
+            if len(r["text"]) > READ_BUDGET_CHARS:
+                item["truncated"] = True
+            items.append(item)
+            used += len(text)
+            i += 1
+        out.update({"items": items, "total": len(rows),
+                    "next_cursor": f"{cursor}:{i}" if i < len(rows) else None,
+                    "is_exhaustive": i >= len(rows)})
+        return out
+
     def _read_linear(self, file: dict, out: dict, cursor: str | None) -> dict:
-        blocks = [b for b in self._md_body(file).split("\n\n") if b.strip()]
         off = _cursor_off(cursor)
-        items, used = [], 0
-        i = off
+        rows = self._prose_chunks(file)
+        if rows:
+            return self._emit(file, rows, out, "b", off)
+        # no indexed prose (table-only workbook, or an unindexed doc): fall
+        # back to raw block addressing
+        blocks = [b for b in self._md_body(file).split("\n\n") if b.strip()]
+        items, used, i = [], 0, off
         while i < len(blocks) and used < READ_BUDGET_CHARS:
             b = blocks[i]
             item = {"locator": f"b:{i}", "text": b[:READ_BUDGET_CHARS],
@@ -665,6 +743,11 @@ class CorpusStore:
             out.update({"error": f"no section matching {want!r} in this document",
                         "available_sections": headings, "items": []})
             return out
+        off = _cursor_off(cursor)
+        rows = self._prose_chunks(file, want)
+        if rows:  # canonical `s:<heading>#<n>` locators, same as search_corpus
+            return self._emit(file, rows, out, "p", off)
+        # section exists in the markdown but carries no indexed prose
         lines, cur, keep = self._md_body(file).splitlines(), "", []
         for ln in lines:
             if ln.startswith("#"):
@@ -672,11 +755,10 @@ class CorpusStore:
                 continue
             if want in cur.lower() and ln.strip() and not ln.startswith("|"):
                 keep.append((cur, ln.strip()))
-        off = _cursor_off(cursor)
         items, used, i = [], 0, off
         while i < len(keep) and used < READ_BUDGET_CHARS:
             sec, text = keep[i]
-            loc = f"s:{sec}"
+            loc = f"s:{sec}#0"
             item = {"locator": loc, "section": sec,
                     "text": text[:READ_BUDGET_CHARS],
                     "citation": self._cite(file, loc, text)}
@@ -1152,6 +1234,23 @@ class CorpusStore:
     # source of truth: every locator resolves through span_at; the validator
     # re-reads the source and recomputes the hash — a fabricated span or hash
     # cannot pass even when it names a real document)
+
+    def file_status(self, doc_id: str, rev: str) -> str | None:
+        """Lifecycle status of one revision on file, or None if absent."""
+        file = next((f for f in self._by_id.get(doc_id, [])
+                     if f["revision"] == rev), None)
+        return file["file_status"] if file else None
+
+    def row_locators(self, doc_id: str, rev: str, t: int) -> list[str]:
+        """Row-group locators indexed for table `t`, in document order."""
+        file = next((f for f in self._by_id.get(doc_id, [])
+                     if f["revision"] == rev), None)
+        if file is None:
+            return []
+        rows = self.db.execute(
+            "SELECT locator FROM chunk_store WHERE dir=? AND kind='rows' AND "
+            "locator LIKE ? ORDER BY id", (file["dir"], f"t:{t}:r:%")).fetchall()
+        return [r["locator"] for r in rows]
 
     def span_at(self, doc_id: str, rev: str, locator: str) -> str | None:
         """Canonical text at a locator, re-read from the source layers.
