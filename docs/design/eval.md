@@ -656,6 +656,40 @@ the attribution above, not by intuition.
    evidence. Most of these failures are inference asserted without a read span,
    not wrong reasoning.
 
+### Measured negative result: prompt exhortation does not fix this
+
+P0 item 1 was implemented as a prompt intervention first, because prompt
+changes are cheap and reversible. It was tested on the two weakest categories
+(`field_extraction` + `topical_exploration`, the same 20 cases, same model,
+same corpus snapshot) against their results in the baseline report:
+
+| | baseline | +"evidence discipline" prompt |
+|---|---:|---:|
+| pass | 4/20 | 4/20 |
+| mean score | 0.910 | **0.870** |
+| `source` critical checks passing | 43% | **19%** |
+| `observation` critical checks passing | 56% | **41%** |
+| factual / grounding / trajectory | .885 / .878 / .975 | .829 / .834 / .925 |
+| efficiency | .925 | **.950** |
+
+**Worse on every dimension except efficiency — and that exception is the
+diagnosis.** The instruction said each claim must either have its span read or
+be dropped as unverified; the model systematically took the *drop* branch,
+using fewer tool calls and asserting less. Telling a model to be rigorous about
+evidence made it more conservative, not more thorough.
+
+The change was reverted. The lesson generalizes to the rest of P0: evidence
+completeness has to be **enforced structurally, not requested** — tool-returned
+citation IDs the answer must reference, a tool contract where an unread locator
+cannot be cited, a planning step whose output is checked by code. An
+exhortation competes with every other instruction in a long prompt; a contract
+does not.
+
+This cost about three minutes and a few dollars to establish, and it is the
+clearest single argument for why the eval exists: a plausible, well-reasoned
+prompt fix regressed the exact metric it targeted, and nothing short of
+measurement would have caught it.
+
 ### P1 — retrieval precision at the passage layer (targets Passage R@1 76.4%)
 
 4. **Table-aware indexing**: index header + row as one retrievable unit with the
